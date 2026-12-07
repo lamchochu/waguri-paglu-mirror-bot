@@ -89,6 +89,16 @@ GOFILE_NOTICE_HTML = (
     "or /login with your personal Google Drive for permanent storage."
 )
 
+BUZZHEAVIER_UPLOAD_HOST = "w.buzzheavier.com"
+BUZZHEAVIER_SITE = "https://buzzheavier.com"
+# Optional: attach uploads to your BuzzHeavier account (Authorization: Bearer <account id>).
+# Leave unset for anonymous uploads.
+BUZZHEAVIER_ACCOUNT_ID = (os.environ.get("BUZZHEAVIER_ACCOUNT_ID") or "").strip()
+BUZZHEAVIER_NOTICE_HTML = (
+    "⚠ <b>Temporary Storage (BuzzHeavier):</b> Anonymous uploads may be removed after a period of inactivity. "
+    "Keep a copy of the original source, or /login with your personal Google Drive for permanent storage."
+)
+
 cancelled = False
 
 
@@ -1670,7 +1680,11 @@ class Mirror:
             else (
                 "Telegram (Leech)"
                 if self.dest == "telegram"
-                else ("Gofile (Guest)" if self.dest == "gofile" else ("GC Shared (5-Day Temp)" if self.is_shared_gc_temp else (job.get("folderName") or "My Drive")))
+                else (
+                    "Gofile (Guest)" if self.dest == "gofile"
+                    else ("BuzzHeavier" if self.dest == "buzzheavier"
+                          else ("GC Shared (5-Day Temp)" if self.is_shared_gc_temp else (job.get("folderName") or "My Drive")))
+                )
             )
         )
         self.custom_name = (job.get("customName") or "").strip()
@@ -2339,7 +2353,135 @@ class Mirror:
             "direct": "",
         }
 
+    # ---------------- BuzzHeavier (anonymous PUT upload) ----------------
+
+    @staticmethod
+    def _buzz_safe_name(name: str) -> str:
+        """BuzzHeavier file names are limited to 500 chars; keep the extension when trimming."""
+        name = (name or "file").replace("\r", "").replace("\n", "").replace("/", "_").strip() or "file"
+        if len(name) <= 500:
+            return name
+        stem, dot, ext = name.rpartition(".")
+        if dot and 0 < len(ext) <= 16:
+            return stem[: 500 - len(ext) - 1] + "." + ext
+        return name[:500]
+
+    def _buzz_upload_once(self, local: Path, label: str = "", host: str = BUZZHEAVIER_UPLOAD_HOST, path: str = "", redirects: int = 0) -> dict:
+        global cancelled
+        file_size = local.stat().st_size
+        disp_name = label or local.name
+        if not path:
+            path = "/" + urllib.parse.quote(self._buzz_safe_name(local.name), safe="")
+
+        conn = http.client.HTTPSConnection(host, 443, timeout=300)
+        try:
+            conn.putrequest("PUT", path)
+            conn.putheader("Content-Length", str(file_size))
+            conn.putheader("Content-Type", "application/octet-stream")
+            conn.putheader("User-Agent", "curl/8.5.0")
+            conn.putheader("Accept", "*/*")
+            if BUZZHEAVIER_ACCOUNT_ID:
+                conn.putheader("Authorization", f"Bearer {BUZZHEAVIER_ACCOUNT_ID}")
+            conn.endheaders()
+
+            sent = 0
+            start = time.time()
+            with open(local, "rb") as f:
+                while True:
+                    if cancelled:
+                        raise InterruptedError("Cancelled by user")
+                    chunk = f.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    conn.send(chunk)
+                    sent += len(chunk)
+                    elapsed = max(0.001, time.time() - start)
+                    speed = sent / elapsed
+                    pct = (100.0 * sent / file_size) if file_size > 0 else 100.0
+                    eta = ((file_size - sent) / speed) if (speed > 0 and file_size > sent) else None
+                    self.tick(disp_name, "Uploading..", min(99.9, pct), sent, file_size, speed, eta, "BuzzHeavier Stream")
+
+            self.tick(disp_name, "Finalizing..", 99.9, file_size, file_size, 0, None, "BuzzHeavier Stream", force=True)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", "replace")
+            if resp.status in (301, 302, 307, 308) and redirects < 3:
+                loc = resp.getheader("Location")
+                if loc:
+                    u = urllib.parse.urlparse(loc)
+                    if u.hostname:
+                        return self._buzz_upload_once(local, label, u.hostname, u.path or path, redirects + 1)
+            try:
+                parsed = json.loads(raw)
+            except Exception:
+                parsed = {}
+            fid = ((parsed.get("data") or {}).get("id")) if isinstance(parsed, dict) else None
+            if not (200 <= resp.status < 300) or not fid:
+                msg = (parsed.get("error") or parsed.get("message")) if isinstance(parsed, dict) else ""
+                raise RuntimeError(f"BuzzHeavier upload failed (HTTP {resp.status}): {msg or raw[:180]}")
+            return {"id": str(fid), "link": f"{BUZZHEAVIER_SITE}/{fid}"}
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def buzz_upload_file(self, local: Path, label: str = "") -> dict:
+        last_err = None
+        for attempt in range(3):
+            try:
+                return self._buzz_upload_once(local, label=label)
+            except InterruptedError:
+                raise
+            except Exception as e:
+                last_err = e
+                time.sleep(2 * (attempt + 1))
+        raise RuntimeError(str(last_err or "BuzzHeavier upload failed"))
+
+    def upload_buzzheavier(self, target: Path):
+        if target.is_file():
+            d = self.buzz_upload_file(target)
+            return {
+                "name": target.name,
+                "link": d["link"],
+                "id": d["id"],
+                "size": path_size(target),
+                "status": "completed",
+                "isDir": False,
+                "shared": True,
+                "direct": "",
+            }
+
+        # Anonymous BuzzHeavier has no folders: upload each file and return one result per file.
+        files = sorted(
+            [p for p in target.rglob("*") if p.is_file() and p.stat().st_size > 0],
+            key=lambda p: (len(p.relative_to(target).parts), str(p)),
+        )
+        if not files:
+            raise RuntimeError("Directory is empty — nothing to upload.")
+        results = []
+        for f in files:
+            rel = f.relative_to(target)
+            try:
+                d = self.buzz_upload_file(f, label=str(rel))
+                results.append({
+                    "name": str(rel),
+                    "link": d["link"],
+                    "id": d["id"],
+                    "size": f.stat().st_size,
+                    "status": "completed",
+                    "isDir": False,
+                    "shared": True,
+                    "direct": "",
+                })
+            except InterruptedError:
+                raise
+            except Exception as e:
+                results.append({"name": str(rel), "status": "failed", "error": str(e)[:200]})
+        return results
+
     def upload(self, target: Path):
+        if self.dest == "buzzheavier":
+            return self.upload_buzzheavier(target)
         if self.dest == "ghrelease":
             return self.upload_github_release(target)
         if self.dest == "telegram":
@@ -4231,7 +4373,7 @@ class Mirror:
         )
         if len(over) > 8:
             over_lines += f"\n<i>…and {len(over) - 8} more oversized file(s)</i>"
-        dest_label = "Gofile (Guest)" if self.dest == "gofile" else html.escape(self.folder_name)
+        dest_label = "Gofile (Guest)" if self.dest == "gofile" else ("BuzzHeavier" if self.dest == "buzzheavier" else html.escape(self.folder_name))
         prompt_text = (
             f"<blockquote><b>Telegram 2 GB Limit Notice</b>\n\n"
             f"{len(over)} file(s) exceed Telegram's <code>2.00 GB</code> Bot upload limit:\n"
@@ -4295,7 +4437,7 @@ class Mirror:
 
         under = [p for p in candidates if p.stat().st_size < TG_BOT_MAX_BYTES]
         over = [p for p in candidates if p.stat().st_size >= TG_BOT_MAX_BYTES]
-        dest_label = "Gofile (Guest)" if self.dest == "gofile" else html.escape(self.folder_name)
+        dest_label = "Gofile (Guest)" if self.dest == "gofile" else ("BuzzHeavier" if self.dest == "buzzheavier" else html.escape(self.folder_name))
 
         if over and not under:
             names = html.escape(truncate(over[0].name, 60))
@@ -4381,7 +4523,7 @@ class Mirror:
             meta = self.gdrive_meta(item)
             name = self.single_name() or meta["name"]
             mime = meta.get("mimeType", "")
-            if self.dest not in ("gofile", "telegram", "ghrelease"):
+            if self.dest not in ("gofile", "telegram", "ghrelease", "buzzheavier"):
                 if mime == FOLDER_MIME and self.mode != "zip":
                     return self.gdrive_clone_folder(meta, name)
                 if mime != FOLDER_MIME and (self.mode == "normal" or mime.startswith("application/vnd.google-apps.")):
@@ -4491,7 +4633,8 @@ class Mirror:
         is_leech = self.dest == "telegram"
         is_gofile = self.dest == "gofile"
         is_gh_release = self.dest == "ghrelease"
-        is_gc_temp = bool(self.is_shared_gc_temp and not is_gofile and not is_leech and not is_gh_release)
+        is_buzz = self.dest == "buzzheavier"
+        is_gc_temp = bool(self.is_shared_gc_temp and not is_gofile and not is_leech and not is_gh_release and not is_buzz)
         completed_with_id = [r for r in ok if r.get("status") == "completed" and r.get("id")]
         total_gc_size = sum(int(r.get("size") or 0) for r in completed_with_id)
         can_req_perm = bool(is_gc_temp and completed_with_id and total_gc_size <= PERM_REQ_MAX_BYTES)
@@ -4608,6 +4751,8 @@ class Mirror:
             )
             if is_gofile:
                 text += "Dest  ·  Gofile (Guest Session)\n\nAccess  ·  Public Link\n\n"
+            elif is_buzz:
+                text += "Dest  ·  BuzzHeavier\n\nAccess  ·  Public Link\n\n"
             else:
                 text += f"Folder  ·  {html.escape(self.folder_name)}\n\n"
                 if r.get("shared") or is_gc_temp:
@@ -4624,6 +4769,9 @@ class Mirror:
             if is_gofile:
                 text += f"\n\n<blockquote>{GOFILE_NOTICE_HTML}</blockquote>"
                 rows = [[{"text": "▸  Open Gofile Folder" if r.get("isDir") else "▸  Open Gofile", "url": r["link"], "style": "success"}]]
+            elif is_buzz:
+                text += f"\n\n<blockquote>{BUZZHEAVIER_NOTICE_HTML}</blockquote>"
+                rows = [[{"text": "▸  Open BuzzHeavier", "url": r["link"], "style": "success"}]]
             else:
                 if is_gc_temp:
                     text += f"\n\n<blockquote>{GC_TEMP_NOTICE_HTML}</blockquote>"
@@ -4646,7 +4794,10 @@ class Mirror:
                 f"<blockquote><b>{'Batch Complete' if ok else 'Batch Failed'}</b>\n\n"
                 f"<code>{len(ok)} / {len(results)} succeeded</code></blockquote>\n\n"
             )
-            dest_line = "Dest  ·  Gofile (Guest Session)" if is_gofile else f"Folder  ·  {html.escape(self.folder_name)}"
+            dest_line = (
+                "Dest  ·  Gofile (Guest Session)" if is_gofile
+                else ("Dest  ·  BuzzHeavier" if is_buzz else f"Folder  ·  {html.escape(self.folder_name)}")
+            )
             tg_line = ""
             if self.tg_sent > 0 or self.tg_skipped > 0 or self.tg_note:
                 if self.tg_sent > 0 and self.tg_skipped > 0:
@@ -4659,7 +4810,10 @@ class Mirror:
             warn_block = (
                 f"\n\n<blockquote>{GOFILE_NOTICE_HTML}</blockquote>"
                 if (is_gofile and ok)
-                else (f"\n\n<blockquote>{GC_TEMP_NOTICE_HTML}</blockquote>" if (is_gc_temp and ok) else "")
+                else (
+                    f"\n\n<blockquote>{BUZZHEAVIER_NOTICE_HTML}</blockquote>" if (is_buzz and ok)
+                    else (f"\n\n<blockquote>{GC_TEMP_NOTICE_HTML}</blockquote>" if (is_gc_temp and ok) else "")
+                )
             )
             footer = (
                 f"\n{dest_line}\n{tg_line}\n"
@@ -4682,6 +4836,9 @@ class Mirror:
             text = header + body + footer
             if is_gofile:
                 kb = {"inline_keyboard": [[{"text": "▸  Open Gofile Folder", "url": self.gofile_link, "style": "success"}]]} if self.gofile_link else None
+            elif is_buzz:
+                first_link = next((r.get("link") for r in ok if r.get("link")), "")
+                kb = {"inline_keyboard": [[{"text": "▸  Open First File", "url": first_link, "style": "success"}]]} if first_link else None
             else:
                 rows = [[{"text": "▸  Open Folder", "url": self.folder_url(), "style": "success"}]]
                 if can_req_perm:
