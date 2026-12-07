@@ -2732,7 +2732,8 @@ async function handleTelegramUpdate(update, env) {
       threadId,
       actorUserId: userId,
       displayUser: username,
-      forceLeech: hasLeechCmdCaption
+      forceLeech: hasLeechCmdCaption,
+      forceMenu: hasMirrorCmdCaption
     });
     return;
   }
@@ -3004,7 +3005,8 @@ async function handleTelegramUpdate(update, env) {
         threadId,
         actorUserId: userId,
         displayUser: username,
-        forceLeech: isLCmd
+        forceLeech: isLCmd,
+        forceMenu: isMCmd
       });
       return;
     }
@@ -3026,6 +3028,7 @@ async function handleTelegramUpdate(update, env) {
   await startTaskFromUrls(chatId, userId, username, msg.message_id, urls, env, {
     forceYtdl: isYtCmd,
     forceLeech: isLCmd,
+    forceMenu: isMCmd,
     chatType,
     chatRecord,
     threadId
@@ -3223,6 +3226,7 @@ async function startTaskFromTelegramMedia(msg, tgMedia, env, ctx = {}) {
   const replyToMsgId = msg.message_id;
 
   const forceLeech = !!ctx.forceLeech;
+  const forceMenu = !!ctx.forceMenu;
   const mCtx = await resolveMirrorContext(chatType, chatId, isChannel ? null : userId, ctx.chatRecord, env);
   const profile = mCtx.profile;
   const defaultDest = forceLeech ? 'telegram' : mCtx.dest;
@@ -3298,7 +3302,7 @@ async function startTaskFromTelegramMedia(msg, tgMedia, env, ctx = {}) {
     createdAt: Date.now()
   };
 
-  if (profile.buttonMode === false && defaultDest !== 'ghrelease') {
+  if (profile.buttonMode === false && !forceMenu && defaultDest !== 'ghrelease') {
     const prep = await sendMessage(
       chatId,
       `<blockquote><b>Preparing Telegram Transfer</b>\n\n<code>${escapeHtml(tgMedia.name)}</code></blockquote>`,
@@ -3369,6 +3373,7 @@ async function handleDocumentMessage(msg, env, ctx = {}) {
 async function startTaskFromUrls(chatId, userId, username, replyToMsgId, urls, env, opts = {}) {
   const forceYtdl = !!opts.forceYtdl;
   const forceLeech = !!opts.forceLeech;
+  const forceMenu = !!opts.forceMenu;
   const editExistingMsgId = opts.editMsgId || null;
   const chatType = opts.chatType || 'private';
   const isChannel = chatType === 'channel';
@@ -3730,7 +3735,7 @@ async function startTaskFromUrls(chatId, userId, username, replyToMsgId, urls, e
 
   await getStore(env).put(`task:${taskId}`, JSON.stringify(task), { expirationTtl: 7200 });
 
-  if (profile.buttonMode === false && defaultDest !== 'ghrelease') {
+  if (profile.buttonMode === false && !forceMenu && defaultDest !== 'ghrelease') {
     await launchMirrorTask(task, env);
     return;
   }
