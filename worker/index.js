@@ -305,7 +305,7 @@ async function fetchMediaOEmbed(rawUrl) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
     if (request.method === 'GET' && url.pathname === '/oauth/callback') {
@@ -322,6 +322,7 @@ export default {
 
     try {
       const update = await request.json();
+      if (ctx && ctx.waitUntil) ctx.waitUntil(ensureBotCommands(env).catch(() => {}));
       await handleTelegramUpdate(update, env);
       return new Response('OK', { status: 200 });
     } catch (err) {
@@ -334,6 +335,7 @@ export default {
     const tasks = [];
     if (!event?.cron || event.cron === '0 */6 * * *') {
       tasks.push(runGcExpiryCleanup(env));
+      tasks.push(ensureBotCommands(env, true));
     }
     if (!event?.cron || event.cron === '30 18 * * *') {
       tasks.push(cleanupGithubWorkflowRuns(env));
@@ -2410,7 +2412,12 @@ async function requestChatApproval(chat, actor, env) {
 
   const reqKey = `req:chat:${cid}`;
   const existing = await getStore(env).get(reqKey);
-  if (existing) return { alreadyPending: true };
+  if (existing) {
+    let reqAt = 0;
+    try { reqAt = Number(JSON.parse(existing).requestedAt) || 0; } catch (_) {}
+    // re-notify the Owner if the old request has been sitting for 6h+ (notification may have been missed)
+    if (Date.now() - reqAt < 6 * 3600 * 1000) return { alreadyPending: true };
+  }
 
   const title = chat.title || chat.username || cid;
   const chatType = chat.type || 'group';
@@ -2449,6 +2456,31 @@ async function requestChatApproval(chat, actor, env) {
   return { alreadyPending: false };
 }
 
+
+async function handleChatMigration(msg, env) {
+  const oldId = String(msg.migrate_to_chat_id ? msg.chat.id : (msg.migrate_from_chat_id || ''));
+  const newId = String(msg.migrate_to_chat_id ? msg.migrate_to_chat_id : msg.chat.id);
+  if (!oldId || !newId || oldId === newId) return;
+  const store = getStore(env);
+  const chats = await getChatsMap(env);
+  let rec = chats[oldId] || null;
+  if (!rec) {
+    const tomb = await store.get(`chat_tomb:${oldId}`);
+    if (tomb) {
+      try { rec = JSON.parse(tomb); } catch (_) {}
+    }
+  }
+  if (!rec) return;
+  if (!chats[newId]) {
+    chats[newId] = { ...rec, chatId: newId, type: 'supergroup', migratedFrom: oldId };
+  }
+  delete chats[oldId];
+  await saveChatsMap(chats, env);
+  await store.delete(`req:chat:${newId}`);
+  await store.delete(`chat_tomb:${oldId}`);
+  await ensureChatCommands(newId, env).catch(() => {});
+}
+
 async function handleMyChatMember(mcm, env) {
   if (!mcm || !mcm.chat || !mcm.new_chat_member) return;
   const chat = mcm.chat;
@@ -2462,6 +2494,8 @@ async function handleMyChatMember(mcm, env) {
   if (newStatus === 'left' || newStatus === 'kicked') {
     const chats = await getChatsMap(env);
     if (chats[cid]) {
+      // keep a short-lived copy: Telegram also sends 'left' for the OLD id when a group upgrades to a supergroup
+      await getStore(env).put(`chat_tomb:${cid}`, JSON.stringify(chats[cid]), { expirationTtl: 259200 });
       delete chats[cid];
       await saveChatsMap(chats, env);
     }
@@ -2486,11 +2520,12 @@ async function handleMyChatMember(mcm, env) {
       };
       await saveChatsMap(chats, env);
       await getStore(env).delete(`req:chat:${cid}`);
+      await ensureChatCommands(cid, env).catch(() => {});
       if (chatType !== 'channel') {
         await sendMessage(
           chat.id,
           `<blockquote><b>Bot Authorized</b></blockquote>\n\n` +
-            `Approved by Owner. Members can now use <code>/m</code>, <code>/yt</code>, <code>/login</code>, and <code>/help</code>.`,
+            `Approved by Owner. Members can now use <code>/m</code> (mirror), <code>/l</code> (leech), <code>/yt</code>, <code>/login</code>, and <code>/help</code>.\n\n${GROUP_USAGE_HINT_HTML}`,
           env
         ).catch(() => {});
       }
@@ -2576,6 +2611,121 @@ async function buildOwnerAdminPanel(tab = 'main', env) {
 // TELEGRAM UPDATE DISPATCHER
 // ============================================================================
 
+
+// ============================================================================
+// BOT COMMAND MENU (the suggestions shown when typing "/")
+// ============================================================================
+
+const BOT_COMMANDS_VERSION = 'v2';
+const BOT_COMMANDS = [
+  { command: 'mirror', description: 'Mirror a link/file (pick destination & options)' },
+  { command: 'm', description: 'Same as /mirror' },
+  { command: 'leech', description: 'Leech a link/file directly into Telegram' },
+  { command: 'l', description: 'Same as /leech' },
+  { command: 'yt', description: 'Download video/audio (yt-dlp)' },
+  { command: 'login', description: 'Connect your Google Drive' },
+  { command: 'ghlogin', description: 'Connect GitHub (for Releases)' },
+  { command: 'settings', description: 'Default destination & preferences' },
+  { command: 'tasks', description: 'Running transfers' },
+  { command: 'history', description: 'Recent transfers' },
+  { command: 'help', description: 'Full guide' },
+  { command: 'start', description: 'About the bot' }
+];
+
+let commandsCheckedAt = 0;
+const chatCommandsMemo = new Map();
+
+async function tgCall(method, payload, env) {
+  const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  return await res.json().catch(() => ({ ok: false }));
+}
+
+async function registerBotCommands(env) {
+  const scopes = [{ type: 'default' }, { type: 'all_private_chats' }, { type: 'all_group_chats' }, { type: 'all_chat_administrators' }];
+  const out = [];
+  for (const scope of scopes) {
+    out.push(await tgCall('setMyCommands', { commands: BOT_COMMANDS, scope }, env));
+  }
+  return out;
+}
+
+async function ensureBotCommands(env, force = false) {
+  if (!env?.TELEGRAM_BOT_TOKEN) return;
+  const now = Date.now();
+  if (!force && now - commandsCheckedAt < 3600 * 1000) return;
+  commandsCheckedAt = now;
+  const key = `cfg:cmds:${BOT_COMMANDS_VERSION}`;
+  const store = getStore(env);
+  if (!force && (await store.get(key))) return;
+  const results = await registerBotCommands(env);
+  if (results.every(r => r && r.ok)) {
+    await store.put(key, '1', { expirationTtl: 7 * 86400 });
+  }
+}
+
+async function ensureChatCommands(chatId, env) {
+  if (!env?.TELEGRAM_BOT_TOKEN || !chatId) return;
+  const cid = String(chatId);
+  const memoAt = chatCommandsMemo.get(cid) || 0;
+  if (Date.now() - memoAt < 6 * 3600 * 1000) return;
+  chatCommandsMemo.set(cid, Date.now());
+  const key = `cfg:chatcmds:${BOT_COMMANDS_VERSION}:${cid}`;
+  const store = getStore(env);
+  if (await store.get(key)) return;
+  const r = await tgCall('setMyCommands', { commands: BOT_COMMANDS, scope: { type: 'chat', chat_id: Number(cid) } }, env);
+  if (r?.ok) await store.put(key, '1', { expirationTtl: 3 * 86400 });
+}
+
+async function getBotUsername(env) {
+  const store = getStore(env);
+  const cached = await store.get('cfg:bot_username');
+  if (cached) return cached;
+  const r = await tgCall('getMe', {}, env);
+  const uname = r?.result?.username || '';
+  if (uname) await store.put('cfg:bot_username', uname, { expirationTtl: 30 * 86400 });
+  return uname;
+}
+
+function getBotId(env) {
+  return String(env.TELEGRAM_BOT_TOKEN || '').split(':')[0];
+}
+
+function isReplyToThisBot(msg, env) {
+  const r = msg?.reply_to_message;
+  return !!(r && r.from && r.from.is_bot && String(r.from.id) === getBotId(env));
+}
+
+const GROUP_USAGE_HINT_HTML =
+  `💡 <b>Tip:</b> Reply to any link, file, or even a bot message with <code>/m</code> (Mirror · choose destination) or <code>/l</code> (Leech straight to Telegram).`;
+
+function extractUrlsFromMessage(m) {
+  if (!m) return [];
+  const out = [];
+  const push = (u) => {
+    if (u && /^https?:\/\//i.test(u) && !out.includes(u)) out.push(u);
+  };
+  for (const u of extractUrls(m.text || m.caption || '')) push(u);
+  for (const e of [...(m.entities || []), ...(m.caption_entities || [])]) {
+    if (e && e.type === 'text_link') push(e.url);
+  }
+  if (!out.length) {
+    // Bot messages usually keep their links on inline buttons — take the first one
+    for (const row of (m.reply_markup?.inline_keyboard || [])) {
+      for (const b of row) {
+        if (b && b.url) {
+          push(b.url);
+          if (out.length) return out;
+        }
+      }
+    }
+  }
+  return out.slice(0, MAX_BATCH_URLS);
+}
+
 async function handleTelegramUpdate(update, env) {
   if (update.my_chat_member) {
     await handleMyChatMember(update.my_chat_member, env);
@@ -2596,7 +2746,14 @@ async function handleTelegramUpdate(update, env) {
   const isPrivate = chatType === 'private';
   const isGroup = chatType === 'group' || chatType === 'supergroup';
   const isChannel = chatType === 'channel' || isChannelPost;
-  const threadId = msg.is_topic_message && msg.message_thread_id ? msg.message_thread_id : (msg.message_thread_id || null);
+  // Only forum topics are real threads. In normal groups message_thread_id is just a reply-chain id
+  // and sending with it fails with "message thread not found" (bot looks dead).
+  const threadId = (msg.is_topic_message && msg.message_thread_id) ? msg.message_thread_id : null;
+
+  if (msg.migrate_to_chat_id || msg.migrate_from_chat_id) {
+    await handleChatMigration(msg, env);
+    return;
+  }
 
   const hasActor = !!(msg.from && !msg.from.is_bot);
   if (hasActor) {
@@ -2618,6 +2775,12 @@ async function handleTelegramUpdate(update, env) {
   const cmd = parsedCmd ? parsedCmd.cmd : '';
   const cmdArgs = parsedCmd ? parsedCmd.args : '';
   const directMedia = extractTelegramMedia(msg, ['/m', '/mirror', '/l', '/leech'].includes(cmd));
+
+  // In groups with several bots, /m@OtherBot must not trigger this bot
+  if (parsedCmd && parsedCmd.bot && !isPrivate) {
+    const me = await getBotUsername(env).catch(() => '');
+    if (me && parsedCmd.bot.toLowerCase() !== me.toLowerCase()) return;
+  }
 
   // 1) DM Access Control: Owner & Admins only
   if (isPrivate) {
@@ -2668,10 +2831,11 @@ async function handleTelegramUpdate(update, env) {
       };
       await saveChatsMap(chats, env);
       await getStore(env).delete(`req:chat:${cid}`);
+      await ensureChatCommands(cid, env).catch(() => {});
       await sendMessage(
         chatId,
         `<blockquote><b>Chat Authorized</b></blockquote>\n\n` +
-          `All members here can now use <code>/m</code>, <code>/yt</code>, <code>/login</code>, and <code>/help</code>.`,
+          `All members here can now use <code>/m</code> (mirror), <code>/l</code> (leech), <code>/yt</code>, <code>/login</code>, and <code>/help</code>.\n\n${GROUP_USAGE_HINT_HTML}`,
         env,
         null,
         msg.message_id,
@@ -2681,6 +2845,9 @@ async function handleTelegramUpdate(update, env) {
     }
 
     chatRecord = await getApprovedChat(chatId, env);
+    if (chatRecord && isGroup) {
+      await ensureChatCommands(chatId, env).catch(() => {});
+    }
     if (!chatRecord) {
       const explicitTrigger = isChannel || ['/start', '/help', '/m', '/mirror', '/l', '/leech', '/yt', '/ytdl', '/login', '/ghlogin', '/request', '/reqgroup'].includes(cmd);
       if (explicitTrigger) {
@@ -3004,6 +3171,14 @@ async function handleTelegramUpdate(update, env) {
 
   // In Groups: ignore bare links that do not start with /m, /l, or /yt
   if (isGroup && !isYtCmd && !isMCmd && !isLCmd) {
+    // A plain reply to one of OUR messages: tell people how to use the bot instead of staying silent
+    if (!cmd && isReplyToThisBot(msg, env) && hasActor) {
+      const hk = `hint:${chatId}:${userId}`;
+      if (!(await getStore(env).get(hk))) {
+        await getStore(env).put(hk, '1', { expirationTtl: 60 });
+        await sendMessage(chatId, GROUP_USAGE_HINT_HTML, env, null, msg.message_id, threadId);
+      }
+    }
     return;
   }
 
@@ -3023,17 +3198,16 @@ async function handleTelegramUpdate(update, env) {
       });
       return;
     }
-    const repliedText = msg.reply_to_message.text || msg.reply_to_message.caption || '';
-    urls = extractUrls(repliedText);
+    urls = extractUrlsFromMessage(msg.reply_to_message);
   }
 
   if (!urls.length) {
     if (isYtCmd) {
       await sendMessage(chatId, `Usage  ·  <code>/yt https://youtube.com/watch?v=...</code>\n\n<i>Works with YouTube, Instagram, TikTok, X, Twitch, Vimeo, SoundCloud, and 1000+ media sites.</i>`, env, null, msg.message_id, threadId);
     } else if (isLCmd) {
-      await sendMessage(chatId, `Usage  ·  <code>/leech https://example.com/file.mkv</code>  or  <code>/l https://example.com/file.mkv</code>\n\n<i>Leeches direct URLs, Drive links, Gofile, SourceForge, media sites, or reply </i><code>/leech</code><i> / </i><code>/l</code><i> to any message/file directly into Telegram (auto-splits files &gt; 2 GB).</i>`, env, null, msg.message_id, threadId);
+      await sendMessage(chatId, `Usage  ·  <code>/leech https://example.com/file.mkv</code>  or  <code>/l https://example.com/file.mkv</code>\n\n<i>Or just reply </i><code>/l</code><i> to any link, file, or bot message.</i>\n\n<i>Leeches direct URLs, Drive links, Gofile, SourceForge, media sites, or reply </i><code>/leech</code><i> / </i><code>/l</code><i> to any message/file directly into Telegram (auto-splits files &gt; 2 GB).</i>`, env, null, msg.message_id, threadId);
     } else if (isMCmd) {
-      await sendMessage(chatId, `Usage  ·  <code>/m https://example.com/file.mkv</code>\n\n<i>You can also forward/send any Telegram file (up to 4 GB), send a </i><code>https://t.me/...</code><i> post link, a </i><code>.txt</code><i> file of URLs, or </i><code>/yt &lt;url&gt;</code><i> / </i><code>/leech &lt;url&gt;</code><i>.</i>`, env, null, msg.message_id, threadId);
+      await sendMessage(chatId, `Usage  ·  <code>/m https://example.com/file.mkv</code>\n\n<i>Or just reply </i><code>/m</code><i> to any link, file, or bot message.</i>\n\n<i>You can also forward/send any Telegram file (up to 4 GB), send a </i><code>https://t.me/...</code><i> post link, a </i><code>.txt</code><i> file of URLs, or </i><code>/yt &lt;url&gt;</code><i> / </i><code>/leech &lt;url&gt;</code><i>.</i>`, env, null, msg.message_id, threadId);
     }
     return;
   }
@@ -3233,7 +3407,7 @@ async function startTaskFromTelegramMedia(msg, tgMedia, env, ctx = {}) {
   const chatId = msg.chat.id;
   const chatType = ctx.chatType || msg.chat.type || 'private';
   const isChannel = chatType === 'channel';
-  const threadId = ctx.threadId || msg.message_thread_id || null;
+  const threadId = ctx.threadId || ((msg.is_topic_message && msg.message_thread_id) ? msg.message_thread_id : null);
   const userId = ctx.actorUserId || msg.from?.id || getOwnerId(env);
   const username = ctx.displayUser || msg.from?.username || msg.from?.first_name || msg.author_signature || msg.chat?.title || 'User';
   const replyToMsgId = msg.message_id;
@@ -3315,7 +3489,7 @@ async function startTaskFromTelegramMedia(msg, tgMedia, env, ctx = {}) {
     createdAt: Date.now()
   };
 
-  if (profile.buttonMode === false && !forceMenu && defaultDest !== 'ghrelease') {
+  if ((profile.buttonMode === false || forceLeech) && !forceMenu && defaultDest !== 'ghrelease') {
     const prep = await sendMessage(
       chatId,
       `<blockquote><b>Preparing Telegram Transfer</b>\n\n<code>${escapeHtml(tgMedia.name)}</code></blockquote>`,
@@ -3748,7 +3922,7 @@ async function startTaskFromUrls(chatId, userId, username, replyToMsgId, urls, e
 
   await getStore(env).put(`task:${taskId}`, JSON.stringify(task), { expirationTtl: 7200 });
 
-  if (profile.buttonMode === false && !forceMenu && defaultDest !== 'ghrelease') {
+  if ((profile.buttonMode === false || forceLeech) && !forceMenu && defaultDest !== 'ghrelease') {
     await launchMirrorTask(task, env);
     return;
   }
@@ -4105,11 +4279,144 @@ async function handleUserPromptInput(chatId, userId, text, promptState, msgId, e
 // CALLBACK QUERY HANDLER
 // ============================================================================
 
+
+// ============================================================================
+// DESTINATION PICKER (shows every destination, not just cycling)
+// ============================================================================
+
+const DEST_META = [
+  { key: 'gdrive', icon: '☁️', label: 'Google Drive', need: '/login' },
+  { key: 'gofile', icon: '☁️', label: 'Gofile (Temp)', need: '' },
+  { key: 'buzzheavier', icon: '☁️', label: 'BuzzHeavier', need: '' },
+  { key: 'ghrelease', icon: '🐙', label: 'GitHub Release', need: '/ghlogin' },
+  { key: 'telegram', icon: '📤', label: 'Telegram (Leech)', need: '' }
+];
+
+function getDestAvailability(task, profile) {
+  const userHasDrive = hasDriveAuth(profile);
+  const userHasGh = hasGithubAuth(profile);
+  const canUseSharedGc = !!(task.chatType && task.chatType !== 'private' && task.driveFolderId && !userHasDrive);
+  return {
+    userHasDrive,
+    userHasGh,
+    canUseSharedGc,
+    ok: {
+      gdrive: userHasDrive || canUseSharedGc,
+      gofile: true,
+      buzzheavier: true,
+      ghrelease: userHasGh,
+      telegram: true
+    }
+  };
+}
+
+function buildDestPickerMessage(task, avail) {
+  const readyCount = DEST_META.filter(d => avail.ok[d.key]).length;
+  const lines = DEST_META.map(d => {
+    const isCur = task.dest === d.key;
+    let status;
+    if (isCur) status = '✅ <b>Selected</b>';
+    else if (avail.ok[d.key]) status = 'Ready';
+    else status = `🔒 <i>Connect with ${d.need}</i>`;
+    let label = d.label;
+    if (d.key === 'gdrive' && !avail.userHasDrive && avail.canUseSharedGc) label = 'Group Drive (5-Day Temp)';
+    return `${d.icon} <b>${label}</b>  ·  ${status}`;
+  });
+  return (
+    `📍 <b>Select Destination</b>\n\n` +
+    `Total Destinations  ·  <code>${DEST_META.length}</code>  (<code>${readyCount}</code> ready)\n\n` +
+    `${lines.join('\n')}\n\n` +
+    `<i>Tap a destination below to switch. 🔒 = account not connected yet.</i>`
+  );
+}
+
+function buildDestPickerKeyboard(task, avail) {
+  const tid = task.taskId;
+  const btns = DEST_META.map(d => {
+    const isCur = task.dest === d.key;
+    let label = d.label;
+    if (d.key === 'gdrive' && !avail.userHasDrive && avail.canUseSharedGc) label = 'Group Drive (5d)';
+    return {
+      text: `${isCur ? '✓ ' : ''}${d.icon} ${label}${avail.ok[d.key] ? '' : ' 🔒'}`,
+      callback_data: `tm_dsel:${tid}:${d.key}`,
+      style: isCur ? 'success' : (avail.ok[d.key] ? 'primary' : undefined)
+    };
+  }).map(b => (b.style ? b : { text: b.text, callback_data: b.callback_data }));
+  const rows = [];
+  for (let i = 0; i < btns.length; i += 2) rows.push(btns.slice(i, i + 2));
+  rows.push([{ text: '↩️ Back', callback_data: `tm_back:${tid}`, style: 'primary' }]);
+  return { inline_keyboard: rows };
+}
+
+async function applyTaskDest(task, nextDest, profile, userId, avail, env) {
+  if (nextDest === 'gdrive') {
+    task.dest = 'gdrive';
+    if (avail.canUseSharedGc) {
+      task.isSharedGcTemp = true;
+      task.hasDrive = false;
+      task.folderId = task.driveFolderId;
+      task.folderName = task.driveFolderName || GC_TEMP_FOLDER_NAME;
+      task.share = true;
+    } else {
+      task.hasDrive = true;
+      task.isSharedGcTemp = false;
+      task.credUserId = String(userId);
+      task.folderId = task.driveFolderId || profile?.folderId || 'root';
+      task.folderName = task.driveFolderName || profile?.folderName || 'My Drive';
+      if (!task.batch) {
+        const accessToken = await getValidAccessToken(userId, env);
+        if (accessToken) {
+          const ex = await findDriveExisting(accessToken, task.folderId, task.customName || task.detectedName);
+          task.duplicateExists = ex.length > 0;
+        }
+      }
+    }
+  } else if (nextDest === 'gofile') {
+    task.dest = 'gofile';
+    task.isSharedGcTemp = false;
+    if (avail.userHasDrive && task.folderId && task.folderId !== '') {
+      task.driveFolderId = task.folderId;
+      task.driveFolderName = task.folderName || profile?.folderName || 'My Drive';
+    }
+    task.folderId = '';
+    task.folderName = 'Gofile (Guest)';
+    task.duplicateExists = false;
+  } else if (nextDest === 'buzzheavier') {
+    task.dest = 'buzzheavier';
+    task.isSharedGcTemp = false;
+    if (avail.userHasDrive && task.folderId && task.folderId !== '') {
+      task.driveFolderId = task.folderId;
+      task.driveFolderName = task.folderName || profile?.folderName || 'My Drive';
+    }
+    task.folderId = '';
+    task.folderName = 'BuzzHeavier';
+    task.share = false;
+    task.duplicateExists = false;
+  } else if (nextDest === 'telegram') {
+    task.dest = 'telegram';
+    task.isSharedGcTemp = false;
+    task.folderId = '';
+    task.folderName = 'Telegram (Leech)';
+    task.duplicateExists = false;
+  } else if (nextDest === 'ghrelease') {
+    task.dest = 'ghrelease';
+    task.isSharedGcTemp = false;
+    task.hasGithub = true;
+    task.ghUser = profile.ghUser;
+    if (!task.ghRepo) task.ghRepo = profile.ghRepo || '';
+    task.folderId = '';
+    task.folderName = task.ghRepo || 'GitHub Release';
+    task.share = false;
+    task.duplicateExists = false;
+  }
+  return task;
+}
+
 async function handleCallbackQuery(cb, env) {
   const chatId = cb.message.chat.id;
   const msgId = cb.message.message_id;
   const chatType = cb.message.chat.type || 'private';
-  const threadId = cb.message.message_thread_id || null;
+  const threadId = (cb.message.is_topic_message && cb.message.message_thread_id) ? cb.message.message_thread_id : null;
   const userId = cb.from.id;
   const data = cb.data || '';
   if (cb.from && !cb.from.is_bot) {
@@ -4236,6 +4543,7 @@ async function handleCallbackQuery(cb, env) {
         approvedAt: Date.now()
       };
       await saveChatsMap(chats, env);
+      await ensureChatCommands(String(targetCid), env).catch(() => {});
       await answerCb(cb.id, 'Chat approved!', false, env);
       await editMessage(
         chatId,
@@ -4247,7 +4555,7 @@ async function handleCallbackQuery(cb, env) {
         await sendMessage(
           targetCid,
           `<blockquote><b>Bot Authorized ✓</b></blockquote>\n\n` +
-            `Approved by Owner! All members here can now use <code>/m</code>, <code>/yt</code>, <code>/login</code>, and <code>/help</code>.`,
+            `Approved by Owner! All members here can now use <code>/m</code> (mirror), <code>/l</code> (leech), <code>/yt</code>, <code>/login</code>, and <code>/help</code>.\n\n${GROUP_USAGE_HINT_HTML}`,
           env
         ).catch(() => {});
       }
@@ -5207,91 +5515,36 @@ async function handleCallbackQuery(cb, env) {
 
     if (action === 'tm_dest') {
       const profile = await getUserProfile(userId, env);
-      const canUseSharedGc = !!(task.chatType && task.chatType !== 'private' && task.driveFolderId && !hasDriveAuth(profile));
-      const userHasDrive = hasDriveAuth(profile);
-      const userHasGh = hasGithubAuth(profile);
+      const avail = getDestAvailability(task, profile);
+      await editMessage(chatId, msgId, buildDestPickerMessage(task, avail), env, buildDestPickerKeyboard(task, avail));
+      await answerCb(cb.id, `${DEST_META.length} destinations`, false, env);
+      return;
+    }
 
-      const destOrder = [];
-      if (userHasDrive || canUseSharedGc) destOrder.push('gdrive');
-      destOrder.push('gofile', 'buzzheavier', 'telegram');
-      if (userHasGh) destOrder.push('ghrelease');
-
-      const curIdx = destOrder.indexOf(task.dest);
-      const nextDest = destOrder[(curIdx + 1) % destOrder.length];
-
-      if (nextDest === 'gdrive') {
-        task.dest = 'gdrive';
-        if (canUseSharedGc) {
-          task.isSharedGcTemp = true;
-          task.hasDrive = false;
-          task.folderId = task.driveFolderId;
-          task.folderName = task.driveFolderName || GC_TEMP_FOLDER_NAME;
-          task.share = true;
-        } else {
-          task.hasDrive = true;
-          task.isSharedGcTemp = false;
-          task.credUserId = String(userId);
-          task.folderId = task.driveFolderId || profile?.folderId || 'root';
-          task.folderName = task.driveFolderName || profile?.folderName || 'My Drive';
-          if (!task.batch) {
-            const accessToken = await getValidAccessToken(userId, env);
-            if (accessToken) {
-              const ex = await findDriveExisting(accessToken, task.folderId, task.customName || task.detectedName);
-              task.duplicateExists = ex.length > 0;
-            }
-          }
-        }
-      } else if (nextDest === 'gofile') {
-        task.dest = 'gofile';
-        task.isSharedGcTemp = false;
-        if (userHasDrive && task.folderId && task.folderId !== '') {
-          task.driveFolderId = task.folderId;
-          task.driveFolderName = task.folderName || profile?.folderName || 'My Drive';
-        }
-        task.folderId = '';
-        task.folderName = 'Gofile (Guest)';
-        task.duplicateExists = false;
-      } else if (nextDest === 'buzzheavier') {
-        task.dest = 'buzzheavier';
-        task.isSharedGcTemp = false;
-        if (userHasDrive && task.folderId && task.folderId !== '') {
-          task.driveFolderId = task.folderId;
-          task.driveFolderName = task.folderName || profile?.folderName || 'My Drive';
-        }
-        task.folderId = '';
-        task.folderName = 'BuzzHeavier';
-        task.share = false;
-        task.duplicateExists = false;
-      } else if (nextDest === 'telegram') {
-        task.dest = 'telegram';
-        task.isSharedGcTemp = false;
-        task.folderId = '';
-        task.folderName = 'Telegram (Leech)';
-        task.duplicateExists = false;
-      } else if (nextDest === 'ghrelease') {
-        task.dest = 'ghrelease';
-        task.isSharedGcTemp = false;
-        task.hasGithub = true;
-        task.ghUser = profile.ghUser;
-        if (!task.ghRepo) task.ghRepo = profile.ghRepo || '';
-        task.folderId = '';
-        task.folderName = task.ghRepo || 'GitHub Release';
-        task.share = false;
-        task.duplicateExists = false;
+    if (action === 'tm_dsel') {
+      const meta = DEST_META.find(d => d.key === arg);
+      if (!meta) {
+        await answerCb(cb.id, 'Unknown destination.', true, env);
+        return;
       }
-
+      const profile = await getUserProfile(userId, env);
+      const avail = getDestAvailability(task, profile);
+      if (!avail.ok[meta.key]) {
+        await answerCb(
+          cb.id,
+          meta.key === 'ghrelease'
+            ? 'GitHub not connected. Use /ghlogin first (DM recommended).'
+            : 'Google Drive not connected. Use /login first.',
+          true,
+          env
+        );
+        return;
+      }
+      await applyTaskDest(task, meta.key, profile, userId, avail, env);
       await getStore(env).put(`task:${tid}`, JSON.stringify(task), { expirationTtl: 7200 });
       await editMessage(chatId, msgId, buildTaskMenuMessage(task), env, buildTaskMenuKeyboard(task));
-      const destToast = task.dest === 'ghrelease'
-        ? 'GitHub Release'
-        : task.dest === 'telegram'
-          ? 'Telegram (Leech)'
-          : task.dest === 'gofile'
-            ? 'Gofile (Temp)'
-            : task.dest === 'buzzheavier'
-              ? 'BuzzHeavier'
-              : (task.isSharedGcTemp ? 'GC Drive (5d)' : 'Google Drive');
-      await answerCb(cb.id, `Destination: ${destToast}`, false, env);
+      const toast = meta.key === 'gdrive' && task.isSharedGcTemp ? 'GC Drive (5d)' : meta.label;
+      await answerCb(cb.id, `Destination: ${toast}`, false, env);
       return;
     }
 
@@ -6525,6 +6778,7 @@ async function sendHelpScreen(chatId, userId, env, opts = {}) {
     `/history — View recent transfers\n\n` +
     `<b>Group Storage Rules</b>\n\n` +
     `• Bare links &amp; casual media in groups are ignored — always use <code>/m</code>, <code>/l</code>, or <code>/yt</code>.\n` +
+    `• You can also <b>reply</b> <code>/m</code> (mirror + options) or <code>/l</code> (direct Telegram leech) to any link, file, or even a bot message — the bot picks the link/file from it.\n` +
     `• Without <code>/login</code>, group <code>/m</code> files upload to shared temporary Drive storage (public link, auto-deleted after <b>5 days</b>; files ≤ 50 GB can be requested for permanent storage).\n` +
     `• With <code>/login</code>, your group mirrors upload straight to <b>your own Drive</b> privately.` +
     `${adminLines}\n\n` +
@@ -7876,30 +8130,49 @@ async function verifyDirectLink(url) {
 
 async function postTelegramMessage(method, payload, env) {
   const endpoint = `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`;
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload)
-  });
-  const data = await res.json();
-  if (!data?.ok && payload.reply_markup?.inline_keyboard) {
-    const hasStyle = payload.reply_markup.inline_keyboard.some(row => row.some(b => b && b.style));
+  const post = async (pl) => {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(pl)
+    });
+    return await res.json();
+  };
+  let cur = payload;
+  let data = await post(cur);
+
+  // Self-heal common group failures instead of silently dropping the reply
+  if (!data?.ok) {
+    const desc = String(data?.description || '').toLowerCase();
+    const fixed = { ...cur };
+    let changed = false;
+    if (fixed.message_thread_id && /thread not found|topic_id_invalid|thread_id_invalid|topic_closed|topic_deleted/.test(desc)) {
+      delete fixed.message_thread_id;
+      changed = true;
+    }
+    if (fixed.reply_to_message_id && /replied not found|reply message not found|reply_message_invalid|message to reply not found/.test(desc)) {
+      delete fixed.reply_to_message_id;
+      changed = true;
+    }
+    if (changed) {
+      cur = fixed;
+      data = await post(cur);
+    }
+  }
+
+  if (!data?.ok && cur.reply_markup?.inline_keyboard) {
+    const hasStyle = cur.reply_markup.inline_keyboard.some(row => row.some(b => b && b.style));
     if (hasStyle) {
       const cleanPayload = {
-        ...payload,
+        ...cur,
         reply_markup: {
-          ...payload.reply_markup,
-          inline_keyboard: payload.reply_markup.inline_keyboard.map(row =>
+          ...cur.reply_markup,
+          inline_keyboard: cur.reply_markup.inline_keyboard.map(row =>
             row.map(({ style: _s, ...btn }) => btn)
           )
         }
       };
-      const retryRes = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(cleanPayload)
-      });
-      return await retryRes.json();
+      return await post(cleanPayload);
     }
   }
   return data;
@@ -7913,7 +8186,10 @@ async function sendMessage(chatId, text, env, replyMarkup = null, replyToMsgId =
     disable_web_page_preview: true
   };
   if (replyMarkup) payload.reply_markup = replyMarkup;
-  if (replyToMsgId) payload.reply_to_message_id = replyToMsgId;
+  if (replyToMsgId) {
+    payload.reply_to_message_id = replyToMsgId;
+    payload.allow_sending_without_reply = true;
+  }
   if (threadId && !replyToMsgId) payload.message_thread_id = threadId;
   return await postTelegramMessage('sendMessage', payload, env);
 }
