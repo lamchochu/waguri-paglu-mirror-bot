@@ -1700,6 +1700,8 @@ class Mirror:
         self.gofile_link = ""
         self.gofile_folders = {}
         self.gofile_src_token = ""
+        self._cur_source_md5 = ""
+        self._md5_cache = {}
 
         items = job.get("items") or []
         if not items and job.get("fileUrl"):
@@ -1842,7 +1844,7 @@ class Mirror:
         q = f"'{parent or 'root'}' in parents and name = '{q_escape(name)}' and trashed = false"
         res = self.drive("GET", "files", {
             "q": q,
-            "fields": "files(id,name,mimeType,webViewLink,size)",
+            "fields": "files(id,name,mimeType,webViewLink,size,md5Checksum)",
             "pageSize": "10",
             "orderBy": "modifiedTime desc",
             "includeItemsFromAllDrives": "true",
@@ -1919,6 +1921,7 @@ class Mirror:
             "isDir": is_dir,
             "shared": shared,
             "direct": direct,
+            "targetMd5": (f.get("md5Checksum") or "").lower() if f else "",
         }
 
     # ---------------- Telemetry ----------------
@@ -2323,6 +2326,7 @@ class Mirror:
                 "isDir": False,
                 "shared": True,
                 "direct": "",
+                "targetMd5": (d.get("md5") or "").lower() or (self._md5_cached(target) if self.mode == "normal" else ""),
             }
 
         files = sorted(
@@ -2449,6 +2453,7 @@ class Mirror:
                 "isDir": False,
                 "shared": True,
                 "direct": "",
+                "targetMd5": self._md5_cached(target) if self.mode == "normal" else "",
             }
 
         # Anonymous BuzzHeavier has no folders: upload each file and return one result per file.
@@ -2496,7 +2501,7 @@ class Mirror:
     def gdrive_meta(self, item: dict) -> dict:
         res = self.drive(
             "GET", f"files/{item['id']}",
-            {"fields": "id,name,mimeType,size,webViewLink"},
+            {"fields": "id,name,mimeType,size,webViewLink,md5Checksum"},
             resource_key=item.get("resourceKey"),
         )
         if not res.get("id"):
@@ -2513,14 +2518,16 @@ class Mirror:
             self.drive("PATCH", f"files/{ex['id']}", {"fields": "id"}, body={"trashed": True})
         res = self.drive(
             "POST", f"files/{meta['id']}/copy",
-            {"fields": "id,name,mimeType,webViewLink,size"},
+            {"fields": "id,name,mimeType,webViewLink,size,md5Checksum"},
             body={"name": final, "parents": [self.folder_id or "root"]},
             resource_key=item.get("resourceKey"),
             timeout=600,
         )
         if not res.get("id"):
             raise RuntimeError(drive_error_text(res, "Drive copy failed"))
-        return self.finalize(res, final, int(res.get("size") or size), False)
+        out = self.finalize(res, final, int(res.get("size") or size), False)
+        out["sourceMd5"] = (meta.get("md5Checksum") or "").lower()
+        return out
 
     def gdrive_clone_folder(self, meta: dict, name: str) -> dict:
         action, final, ex = self.resolve_conflict(self.folder_id, name, True)
@@ -3096,6 +3103,8 @@ class Mirror:
         name = re.sub(r'[/\\?%*:|"<>]', "_", str(name)).strip() or f"gofile_{JOB_ID}"
         size_hint = int(item.get("size") or 0)
         md5 = str(item.get("md5") or "").lower()
+        if md5 and self.mode == "normal":
+            self._cur_source_md5 = md5
         token = self.gofile_src_account()
         dest_dir.mkdir(parents=True, exist_ok=True)
 
@@ -4050,6 +4059,7 @@ class Mirror:
                             "msgId": getattr(sent_msg, "id", None),
                             "direct": "",
                             "shared": False,
+                            "targetMd5": self._md5_cached(fpath) if self.mode == "normal" else "",
                         })
                     finally:
                         if thumb:
@@ -4314,6 +4324,8 @@ class Mirror:
                     "direct": dl_url if not self.gh_draft else "",
                     "releaseUrl": rel_url,
                     "shared": not self.gh_draft,
+                    "targetMd5": self._md5_cached(fpath) if self.mode == "normal" else "",
+                    "splitPart": bool(split_dirs and fpath.parent in split_dirs),
                 })
             return items_out
         finally:
@@ -4360,6 +4372,9 @@ class Mirror:
                     base_root=(None if split_dirs else base_root),
                 )
             )
+            if split_dirs:
+                for si in sent_items:
+                    si["splitPart"] = True
             self.tg_sent += len(sent_items)
             return sent_items
         finally:
@@ -4509,30 +4524,61 @@ class Mirror:
                 target = zipped
         return self.upload(target)
 
+    def _md5_cached(self, path: Path) -> str:
+        try:
+            st = path.stat()
+            key = (str(path.resolve()), st.st_size, st.st_mtime_ns)
+        except OSError:
+            return ""
+        if key not in self._md5_cache:
+            try:
+                self._md5_cache[key] = md5_file(path)
+            except OSError:
+                return ""
+        return self._md5_cache[key]
+
+    def _attach_source_md5(self, res):
+        if self.mode == "normal" and self._cur_source_md5:
+            if isinstance(res, list):
+                for entry in res:
+                    if isinstance(entry, dict) and not entry.get("sourceMd5"):
+                        entry["sourceMd5"] = self._cur_source_md5
+            elif isinstance(res, dict) and not res.get("sourceMd5"):
+                res["sourceMd5"] = self._cur_source_md5
+        if isinstance(res, list):
+            return res[0] if len(res) == 1 else {"_multi": res}
+        return res
+
     def process_item(self, item: dict, item_dir: Path) -> dict:
+        self._cur_source_md5 = ""
         item = self.resolve_item(item)
         if item.get("type") == "gdrive":
             if not self.access_token:
                 if item.get("url"):
                     local = self.aria_download(item["url"], item_dir, out_name=self.single_name(), label=self.item_label(item))
-                    return self.process_and_upload(local)
-                rk = f"&resourcekey={urllib.parse.quote(item['resourceKey'])}" if item.get("resourceKey") else ""
-                pub_url = f"https://drive.usercontent.google.com/download?id={urllib.parse.quote(item['id'])}&export=download&confirm=t{rk}"
-                local = self.aria_download(pub_url, item_dir, out_name=self.single_name(), label=self.item_label(item))
-                return self.process_and_upload(local)
+                else:
+                    rk = f"&resourcekey={urllib.parse.quote(item['resourceKey'])}" if item.get("resourceKey") else ""
+                    pub_url = f"https://drive.usercontent.google.com/download?id={urllib.parse.quote(item['id'])}&export=download&confirm=t{rk}"
+                    local = self.aria_download(pub_url, item_dir, out_name=self.single_name(), label=self.item_label(item))
+                if self.mode == "normal" and local.is_file():
+                    self._cur_source_md5 = self._md5_cached(local)
+                res = self.process_and_upload(local)
+                return self._attach_source_md5(res)
             meta = self.gdrive_meta(item)
             name = self.single_name() or meta["name"]
             mime = meta.get("mimeType", "")
+            if self.mode == "normal" and meta.get("md5Checksum"):
+                self._cur_source_md5 = str(meta["md5Checksum"]).lower()
             if self.dest not in ("gofile", "telegram", "ghrelease", "buzzheavier"):
                 if mime == FOLDER_MIME and self.mode != "zip":
                     return self.gdrive_clone_folder(meta, name)
                 if mime != FOLDER_MIME and (self.mode == "normal" or mime.startswith("application/vnd.google-apps.")):
                     return self.gdrive_copy_file(item, meta, name)
         local = self.acquire_local(item, item_dir)
+        if self.mode == "normal" and local.is_file() and not self._cur_source_md5:
+            self._cur_source_md5 = self._md5_cached(local)
         res = self.process_and_upload(local)
-        if isinstance(res, list):
-            return res[0] if len(res) == 1 else {"_multi": res}
-        return res
+        return self._attach_source_md5(res)
 
     def run_batch_zip(self) -> list:
         bdir = DL_DIR / "batch"
@@ -4626,6 +4672,44 @@ class Mirror:
         role = (self.job.get("userRole") or "").strip()
         return f"{u} [{role}]" if role else u
 
+    def checksum_html(self, r: dict, is_leech: bool = False) -> str:
+        """Show Source & Mirrored/Leeched MD5 only for normal Mirror/Leech single-file transfers."""
+        if self.mode != "normal" or r.get("isDir"):
+            return ""
+        src = (r.get("sourceMd5") or "").strip().lower()
+        tgt = (r.get("targetMd5") or "").strip().lower()
+        if not src and not tgt:
+            return ""
+        lines = []
+        if src:
+            lines.append(f"Source MD5  ·  <code>{html.escape(src)}</code>")
+        label = "Leeched MD5" if is_leech else "Mirrored MD5"
+        if tgt:
+            lines.append(f"{label}  ·  <code>{html.escape(tgt)}</code>")
+        if src and tgt and not r.get("splitPart"):
+            status = "✅ Matched" if src == tgt else "⚠️ Mismatch"
+            lines.append(f"Integrity  ·  {status}")
+        return "\n\n".join(lines) + "\n\n"
+
+    def checksum_compact_html(self, r: dict, is_leech: bool = False) -> str:
+        """Compact per-file Source & Mirrored/Leeched MD5 for batch/multi-file Mirror/Leech reports."""
+        if self.mode != "normal" or r.get("isDir"):
+            return ""
+        src = (r.get("sourceMd5") or "").strip().lower()
+        tgt = (r.get("targetMd5") or "").strip().lower()
+        if not src and not tgt:
+            return ""
+        label = "Leeched" if is_leech else "Mirrored"
+        parts = []
+        if src:
+            parts.append(f"    Source MD5: <code>{html.escape(src)}</code>\n")
+        if tgt:
+            badge = ""
+            if src and not r.get("splitPart"):
+                badge = " ✅" if src == tgt else " ⚠️"
+            parts.append(f"    {label} MD5: <code>{html.escape(tgt)}</code>{badge}\n")
+        return "".join(parts)
+
     def report(self, results: list):
         elapsed = fmt_duration(time.time() - self.task_start)
         ok = [r for r in results if r.get("status") in ("completed", "skipped")]
@@ -4657,6 +4741,7 @@ class Mirror:
                     f"<blockquote><b>GitHub Release Published</b>\n\n"
                     f"<code>{html.escape(r['name'])}</code></blockquote>\n\n"
                     f"Size  ·  <code>{fmt_bytes(r.get('size', 0))}</code>\n\n"
+                    f"{self.checksum_html(r, is_leech=False)}"
                     f"Repo  ·  <code>{html.escape(self.gh_repo)}</code>\n\n"
                     f"Tag  ·  <code>{html.escape(self.gh_tag)}</code>\n\n"
                     f"{flag_line}"
@@ -4686,6 +4771,7 @@ class Mirror:
                             line = f"{n}. ✓ <a href=\"{html.escape(r['direct'], quote=True)}\">{name}</a>  <code>{fmt_bytes(r.get('size', 0))}</code>\n"
                         else:
                             line = f"{n}. ✓ <code>{name}</code>  <code>{fmt_bytes(r.get('size', 0))}</code>\n"
+                        line += self.checksum_compact_html(r, is_leech=False)
                     else:
                         line = f"{n}. ✗ <code>{name}</code>\n    <i>{html.escape(truncate(r.get('error', 'failed'), 120))}</i>\n"
                     if len(header) + len(body) + len(line) + len(footer) > 3900:
@@ -4708,6 +4794,7 @@ class Mirror:
                     f"<blockquote><b>Leech Complete</b>\n\n"
                     f"<code>{html.escape(r['name'])}</code></blockquote>\n\n"
                     f"Size  ·  <code>{fmt_bytes(r.get('size', 0))}</code>\n\n"
+                    f"{self.checksum_html(r, is_leech=True)}"
                     f"Dest  ·  Telegram Chat ({'Document' if self.leech_as_doc else 'Media'})\n\n"
                     f"Elapsed  ·  <code>{elapsed}</code>\n\nUser  ·  {html.escape(self.uname())}"
                 )
@@ -4730,6 +4817,7 @@ class Mirror:
                             line = f"{n}. ✓ <a href=\"{html.escape(r['link'], quote=True)}\">{name}</a>  <code>{fmt_bytes(r.get('size', 0))}</code>\n"
                         else:
                             line = f"{n}. ✓ <code>{name}</code>  <code>{fmt_bytes(r.get('size', 0))}</code>\n"
+                        line += self.checksum_compact_html(r, is_leech=True)
                     else:
                         line = f"{n}. ✗ <code>{name}</code>\n    <i>{html.escape(truncate(r.get('error', 'failed'), 120))}</i>\n"
                     if len(header) + len(body) + len(line) + len(footer) > 3900:
@@ -4748,6 +4836,7 @@ class Mirror:
                 f"<blockquote><b>{title}</b>\n\n"
                 f"<code>{html.escape(r['name'])}</code></blockquote>\n\n"
                 f"Size  ·  <code>{fmt_bytes(r.get('size', 0))}</code>\n\n"
+                f"{self.checksum_html(r, is_leech=False)}"
             )
             if is_gofile:
                 text += "Dest  ·  Gofile (Guest Session)\n\nAccess  ·  Public Link\n\n"
@@ -4825,8 +4914,10 @@ class Mirror:
                 name = html.escape(truncate(r.get("name", "item"), 48))
                 if r.get("status") == "completed":
                     line = f"{n}. ✓ <a href=\"{html.escape(r['link'], quote=True)}\">{name}</a>  <code>{fmt_bytes(r.get('size', 0))}</code>\n"
+                    line += self.checksum_compact_html(r, is_leech=False)
                 elif r.get("status") == "skipped":
                     line = f"{n}. ↷ <a href=\"{html.escape(r['link'], quote=True)}\">{name}</a>  <i>exists, skipped</i>\n"
+                    line += self.checksum_compact_html(r, is_leech=False)
                 else:
                     line = f"{n}. ✗ <code>{name}</code>\n    <i>{html.escape(truncate(r.get('error', 'failed'), 120))}</i>\n"
                 if len(header) + len(body) + len(line) + len(footer) > 3900:
