@@ -2700,7 +2700,27 @@ function isReplyToThisBot(msg, env) {
 }
 
 const GROUP_USAGE_HINT_HTML =
-  `💡 <b>Tip:</b> Reply to any link, file, or even a bot message with <code>/m</code> (Mirror · choose destination) or <code>/l</code> (Leech straight to Telegram).`;
+  `💡 <b>Tip:</b> Send a link/file, then send <code>/m</code> (Mirror · choose destination) or <code>/l</code> (Leech straight to Telegram) — or reply with it to any link, file, or bot message.`;
+
+
+// Remember the user's latest file / link in a group so a bare /m or /l (no reply, no link) can use it
+async function rememberRecentInput(chatId, userId, payload, env) {
+  try {
+    await getStore(env).put(`recent:${chatId}:${userId}`, JSON.stringify(payload), { expirationTtl: 900 });
+  } catch (_) {}
+}
+
+async function takeRecentInput(chatId, userId, env) {
+  try {
+    const key = `recent:${chatId}:${userId}`;
+    const raw = await getStore(env).get(key);
+    if (!raw) return null;
+    await getStore(env).delete(key);
+    return JSON.parse(raw);
+  } catch (_) {
+    return null;
+  }
+}
 
 function extractUrlsFromMessage(m) {
   if (!m) return [];
@@ -2894,6 +2914,7 @@ async function handleTelegramUpdate(update, env) {
     const hasMirrorCmdCaption = cmd === '/m' || cmd === '/mirror';
     const hasLeechCmdCaption = cmd === '/l' || cmd === '/leech';
     if (isGroup && !hasMirrorCmdCaption && !hasLeechCmdCaption) {
+      if (hasActor) await rememberRecentInput(chatId, userId, { kind: 'media', media: directMedia }, env);
       return;
     }
     const isSmallTxt =
@@ -3171,6 +3192,10 @@ async function handleTelegramUpdate(update, env) {
 
   // In Groups: ignore bare links that do not start with /m, /l, or /yt
   if (isGroup && !isYtCmd && !isMCmd && !isLCmd) {
+    if (!cmd && hasActor) {
+      const seenUrls = extractUrlsFromMessage(msg);
+      if (seenUrls.length) await rememberRecentInput(chatId, userId, { kind: 'urls', urls: seenUrls }, env);
+    }
     // A plain reply to one of OUR messages: tell people how to use the bot instead of staying silent
     if (!cmd && isReplyToThisBot(msg, env) && hasActor) {
       const hk = `hint:${chatId}:${userId}`;
@@ -3201,13 +3226,31 @@ async function handleTelegramUpdate(update, env) {
     urls = extractUrlsFromMessage(msg.reply_to_message);
   }
 
+  // Bare /m, /l or /yt (no link, no usable reply): use the user's latest file/link from the last 15 min
+  if (!urls.length && (isMCmd || isLCmd || isYtCmd) && hasActor) {
+    const recent = await takeRecentInput(chatId, userId, env);
+    if (recent?.kind === 'media' && recent.media && (isMCmd || isLCmd)) {
+      await startTaskFromTelegramMedia(msg, recent.media, env, {
+        chatType,
+        chatRecord,
+        threadId,
+        actorUserId: userId,
+        displayUser: username,
+        forceLeech: isLCmd,
+        forceMenu: isMCmd
+      });
+      return;
+    }
+    if (recent?.kind === 'urls' && Array.isArray(recent.urls)) urls = recent.urls;
+  }
+
   if (!urls.length) {
     if (isYtCmd) {
       await sendMessage(chatId, `Usage  ·  <code>/yt https://youtube.com/watch?v=...</code>\n\n<i>Works with YouTube, Instagram, TikTok, X, Twitch, Vimeo, SoundCloud, and 1000+ media sites.</i>`, env, null, msg.message_id, threadId);
     } else if (isLCmd) {
-      await sendMessage(chatId, `Usage  ·  <code>/leech https://example.com/file.mkv</code>  or  <code>/l https://example.com/file.mkv</code>\n\n<i>Or just reply </i><code>/l</code><i> to any link, file, or bot message.</i>\n\n<i>Leeches direct URLs, Drive links, Gofile, SourceForge, media sites, or reply </i><code>/leech</code><i> / </i><code>/l</code><i> to any message/file directly into Telegram (auto-splits files &gt; 2 GB).</i>`, env, null, msg.message_id, threadId);
+      await sendMessage(chatId, `Usage  ·  <code>/leech https://example.com/file.mkv</code>  or  <code>/l https://example.com/file.mkv</code>\n\n<i>Or send the file/link first, then send </i><code>/l</code><i> (or reply </i><code>/l</code><i> to it).</i>\n\n<i>Leeches direct URLs, Drive links, Gofile, SourceForge, media sites, or reply </i><code>/leech</code><i> / </i><code>/l</code><i> to any message/file directly into Telegram (auto-splits files &gt; 2 GB).</i>`, env, null, msg.message_id, threadId);
     } else if (isMCmd) {
-      await sendMessage(chatId, `Usage  ·  <code>/m https://example.com/file.mkv</code>\n\n<i>Or just reply </i><code>/m</code><i> to any link, file, or bot message.</i>\n\n<i>You can also forward/send any Telegram file (up to 4 GB), send a </i><code>https://t.me/...</code><i> post link, a </i><code>.txt</code><i> file of URLs, or </i><code>/yt &lt;url&gt;</code><i> / </i><code>/leech &lt;url&gt;</code><i>.</i>`, env, null, msg.message_id, threadId);
+      await sendMessage(chatId, `Usage  ·  <code>/m https://example.com/file.mkv</code>\n\n<i>Or send the file/link first, then send </i><code>/m</code><i> (or reply </i><code>/m</code><i> to it).</i>\n\n<i>You can also forward/send any Telegram file (up to 4 GB), send a </i><code>https://t.me/...</code><i> post link, a </i><code>.txt</code><i> file of URLs, or </i><code>/yt &lt;url&gt;</code><i> / </i><code>/leech &lt;url&gt;</code><i>.</i>`, env, null, msg.message_id, threadId);
     }
     return;
   }
