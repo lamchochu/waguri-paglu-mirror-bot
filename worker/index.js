@@ -3209,8 +3209,16 @@ async function handleTelegramUpdate(update, env) {
 
   let urls = extractUrls(text);
 
-  if (!urls.length && (isMCmd || isYtCmd || isLCmd) && msg.reply_to_message) {
-    const repliedMedia = extractTelegramMedia(msg.reply_to_message, true);
+  // Telegram may deliver the replied-to message as reply_to_message OR external_reply (newer clients/topics)
+  let replySrc = msg.reply_to_message || null;
+  if (!extractTelegramMedia(replySrc, true) && !extractUrlsFromMessage(replySrc).length && msg.external_reply) {
+    const ext = msg.external_reply;
+    const extMsgId = ext.message_id || msg.reply_to_message?.message_id;
+    if (extMsgId) replySrc = { ...ext, message_id: extMsgId, chat: ext.chat || msg.chat };
+  }
+
+  if (!urls.length && (isMCmd || isYtCmd || isLCmd) && replySrc) {
+    const repliedMedia = extractTelegramMedia(replySrc, true);
     if (repliedMedia && (isMCmd || isLCmd)) {
       await startTaskFromTelegramMedia(msg, repliedMedia, env, {
         chatType,
@@ -3223,7 +3231,7 @@ async function handleTelegramUpdate(update, env) {
       });
       return;
     }
-    urls = extractUrlsFromMessage(msg.reply_to_message);
+    urls = extractUrlsFromMessage(replySrc);
   }
 
   // Bare /m, /l or /yt (no link, no usable reply): use the user's latest file/link from the last 15 min
@@ -3245,6 +3253,19 @@ async function handleTelegramUpdate(update, env) {
   }
 
   if (!urls.length) {
+    if ((isMCmd || isLCmd) && (msg.reply_to_message || msg.external_reply)) {
+      const rs = msg.reply_to_message || msg.external_reply;
+      const keys = Object.keys(rs).filter(k => !['from', 'chat', 'date', 'message_id', 'sender_chat'].includes(k)).slice(0, 12).join(', ') || 'none';
+      await sendMessage(
+        chatId,
+        `<blockquote><b>Reply found, but no file or link inside it</b></blockquote>\n\n<i>Replied message contains:</i> <code>${escapeHtml(keys)}</code>\n<i>Reply /m or /l to a file, video, audio, or a message with a link. If this still fails, send this line to the developer.</i>`,
+        env,
+        null,
+        msg.message_id,
+        threadId
+      );
+      return;
+    }
     if (isYtCmd) {
       await sendMessage(chatId, `Usage  ·  <code>/yt https://youtube.com/watch?v=...</code>\n\n<i>Works with YouTube, Instagram, TikTok, X, Twitch, Vimeo, SoundCloud, and 1000+ media sites.</i>`, env, null, msg.message_id, threadId);
     } else if (isLCmd) {
