@@ -30,7 +30,6 @@ jobs:
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
           YTDL_COOKIES: ${{ secrets.YTDL_COOKIES }}
           BUZZHEAVIER_ACCOUNT_ID: ${{ secrets.BUZZHEAVIER_ACCOUNT_ID }}
-          PIXELDRAIN_API_KEY: ${{ secrets.PIXELDRAIN_API_KEY }}
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: |
           python3 runner/mirror_runner.py

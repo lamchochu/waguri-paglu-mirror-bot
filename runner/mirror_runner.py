@@ -99,16 +99,6 @@ BUZZHEAVIER_NOTICE_HTML = (
     "Keep a copy of the original source, or /login with your personal Google Drive for permanent storage."
 )
 
-PIXELDRAIN_UPLOAD_HOST = "pixeldrain.com"
-PIXELDRAIN_SITE = "https://pixeldrain.com"
-# Optional: attach uploads to your Pixeldrain account (HTTP Basic auth, API key as the password).
-# Leave unset for anonymous uploads.
-PIXELDRAIN_API_KEY = (os.environ.get("PIXELDRAIN_API_KEY") or "").strip()
-PIXELDRAIN_NOTICE_HTML = (
-    "⚠ <b>Temporary Storage (Pixeldrain):</b> Anonymous uploads may be removed after a period of inactivity. "
-    "Keep a copy of the original source, or /login with your personal Google Drive for permanent storage."
-)
-
 cancelled = False
 
 
@@ -1693,8 +1683,7 @@ class Mirror:
                 else (
                     "Gofile (Guest)" if self.dest == "gofile"
                     else ("BuzzHeavier" if self.dest == "buzzheavier"
-                          else ("Pixeldrain" if self.dest == "pixeldrain"
-                                else ("GC Shared (5-Day Temp)" if self.is_shared_gc_temp else (job.get("folderName") or "My Drive"))))
+                          else ("GC Shared (5-Day Temp)" if self.is_shared_gc_temp else (job.get("folderName") or "My Drive")))
                 )
             )
         )
@@ -2498,146 +2487,9 @@ class Mirror:
                 results.append({"name": str(rel), "status": "failed", "error": str(e)[:200]})
         return results
 
-    # ---------------- Pixeldrain (anonymous PUT upload) ----------------
-
-    @staticmethod
-    def _pixel_safe_name(name: str) -> str:
-        """Pixeldrain file names are limited to 255 chars; keep the extension when trimming."""
-        name = (name or "file").replace("\r", "").replace("\n", "").replace("/", "_").strip() or "file"
-        if len(name) <= 255:
-            return name
-        stem, dot, ext = name.rpartition(".")
-        if dot and 0 < len(ext) <= 16:
-            return stem[: 255 - len(ext) - 1] + "." + ext
-        return name[:255]
-
-    def _pixel_upload_once(self, local: Path, label: str = "", host: str = PIXELDRAIN_UPLOAD_HOST, path: str = "", redirects: int = 0) -> dict:
-        global cancelled
-        file_size = local.stat().st_size
-        disp_name = label or local.name
-        if not path:
-            path = "/api/file/" + urllib.parse.quote(self._pixel_safe_name(local.name), safe="")
-
-        conn = http.client.HTTPSConnection(host, 443, timeout=300)
-        try:
-            conn.putrequest("PUT", path)
-            conn.putheader("Content-Length", str(file_size))
-            conn.putheader("Content-Type", "application/octet-stream")
-            conn.putheader("User-Agent", "curl/8.5.0")
-            conn.putheader("Accept", "*/*")
-            if PIXELDRAIN_API_KEY:
-                token = base64.b64encode(f":{PIXELDRAIN_API_KEY}".encode("utf-8")).decode("ascii")
-                conn.putheader("Authorization", f"Basic {token}")
-            conn.endheaders()
-
-            sent = 0
-            start = time.time()
-            with open(local, "rb") as f:
-                while True:
-                    if cancelled:
-                        raise InterruptedError("Cancelled by user")
-                    chunk = f.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    conn.send(chunk)
-                    sent += len(chunk)
-                    elapsed = max(0.001, time.time() - start)
-                    speed = sent / elapsed
-                    pct = (100.0 * sent / file_size) if file_size > 0 else 100.0
-                    eta = ((file_size - sent) / speed) if (speed > 0 and file_size > sent) else None
-                    self.tick(disp_name, "Uploading..", min(99.9, pct), sent, file_size, speed, eta, "Pixeldrain Stream")
-
-            self.tick(disp_name, "Finalizing..", 99.9, file_size, file_size, 0, None, "Pixeldrain Stream", force=True)
-            resp = conn.getresponse()
-            raw = resp.read().decode("utf-8", "replace")
-            if resp.status in (301, 302, 307, 308) and redirects < 3:
-                loc = resp.getheader("Location")
-                if loc:
-                    u = urllib.parse.urlparse(loc)
-                    if u.hostname:
-                        return self._pixel_upload_once(local, label, u.hostname, u.path or path, redirects + 1)
-            try:
-                parsed = json.loads(raw)
-            except Exception:
-                parsed = {}
-            fid = parsed.get("id") if isinstance(parsed, dict) else None
-            if resp.status in (401, 403) and not PIXELDRAIN_API_KEY:
-                raise PermissionError(
-                    "Pixeldrain now requires an API key for uploads. Add a GitHub Actions secret "
-                    "PIXELDRAIN_API_KEY (free key from pixeldrain.com/user/api_keys)."
-                )
-            if not (200 <= resp.status < 300) or not fid:
-                msg = ""
-                if isinstance(parsed, dict):
-                    msg = parsed.get("message") or parsed.get("value") or parsed.get("error") or ""
-                raise RuntimeError(f"Pixeldrain upload failed (HTTP {resp.status}): {msg or raw[:180]}")
-            return {"id": str(fid), "link": f"{PIXELDRAIN_SITE}/u/{fid}"}
-        finally:
-            try:
-                conn.close()
-            except Exception:
-                pass
-
-    def pixel_upload_file(self, local: Path, label: str = "") -> dict:
-        last_err = None
-        for attempt in range(3):
-            try:
-                return self._pixel_upload_once(local, label=label)
-            except (InterruptedError, PermissionError):
-                raise
-            except Exception as e:
-                last_err = e
-                time.sleep(2 * (attempt + 1))
-        raise RuntimeError(str(last_err or "Pixeldrain upload failed"))
-
-    def upload_pixeldrain(self, target: Path):
-        if target.is_file():
-            d = self.pixel_upload_file(target)
-            return {
-                "name": target.name,
-                "link": d["link"],
-                "id": d["id"],
-                "size": path_size(target),
-                "status": "completed",
-                "isDir": False,
-                "shared": True,
-                "direct": "",
-                "targetMd5": self._md5_cached(target) if self.mode == "normal" else "",
-            }
-
-        # Anonymous Pixeldrain has no folders here: upload each file and return one result per file.
-        files = sorted(
-            [p for p in target.rglob("*") if p.is_file() and p.stat().st_size > 0],
-            key=lambda p: (len(p.relative_to(target).parts), str(p)),
-        )
-        if not files:
-            raise RuntimeError("Directory is empty — nothing to upload.")
-        results = []
-        for f in files:
-            rel = f.relative_to(target)
-            try:
-                d = self.pixel_upload_file(f, label=str(rel))
-                results.append({
-                    "name": str(rel),
-                    "link": d["link"],
-                    "id": d["id"],
-                    "size": f.stat().st_size,
-                    "status": "completed",
-                    "isDir": False,
-                    "shared": True,
-                    "direct": "",
-                })
-            except InterruptedError:
-                raise
-            except Exception as e:
-                results.append({"name": str(rel), "status": "failed", "error": str(e)[:200]})
-        return results
-
     def upload(self, target: Path):
         if self.dest == "buzzheavier":
             return self.upload_buzzheavier(target)
-        if self.dest == "pixeldrain":
-            return self.upload_pixeldrain(target)
         if self.dest == "ghrelease":
             return self.upload_github_release(target)
         if self.dest == "telegram":
@@ -4541,7 +4393,7 @@ class Mirror:
         )
         if len(over) > 8:
             over_lines += f"\n<i>…and {len(over) - 8} more oversized file(s)</i>"
-        dest_label = "Gofile (Guest)" if self.dest == "gofile" else ("BuzzHeavier" if self.dest == "buzzheavier" else ("Pixeldrain" if self.dest == "pixeldrain" else html.escape(self.folder_name)))
+        dest_label = "Gofile (Guest)" if self.dest == "gofile" else ("BuzzHeavier" if self.dest == "buzzheavier" else html.escape(self.folder_name))
         prompt_text = (
             f"<blockquote><b>Telegram 2 GB Limit Notice</b>\n\n"
             f"{len(over)} file(s) exceed Telegram's <code>2.00 GB</code> Bot upload limit:\n"
@@ -4605,7 +4457,7 @@ class Mirror:
 
         under = [p for p in candidates if p.stat().st_size < TG_BOT_MAX_BYTES]
         over = [p for p in candidates if p.stat().st_size >= TG_BOT_MAX_BYTES]
-        dest_label = "Gofile (Guest)" if self.dest == "gofile" else ("BuzzHeavier" if self.dest == "buzzheavier" else ("Pixeldrain" if self.dest == "pixeldrain" else html.escape(self.folder_name)))
+        dest_label = "Gofile (Guest)" if self.dest == "gofile" else ("BuzzHeavier" if self.dest == "buzzheavier" else html.escape(self.folder_name))
 
         if over and not under:
             names = html.escape(truncate(over[0].name, 60))
@@ -4726,7 +4578,7 @@ class Mirror:
             if self.mode == "normal" and meta.get("md5Checksum"):
                 self._cur_source_md5 = str(meta["md5Checksum"]).lower()
                 self._cur_source_provided = True
-            if self.dest not in ("gofile", "telegram", "ghrelease", "buzzheavier", "pixeldrain"):
+            if self.dest not in ("gofile", "telegram", "ghrelease", "buzzheavier"):
                 if mime == FOLDER_MIME and self.mode != "zip":
                     return self.gdrive_clone_folder(meta, name)
                 if mime != FOLDER_MIME and (self.mode == "normal" or mime.startswith("application/vnd.google-apps.")):
@@ -4881,8 +4733,7 @@ class Mirror:
         is_gofile = self.dest == "gofile"
         is_gh_release = self.dest == "ghrelease"
         is_buzz = self.dest == "buzzheavier"
-        is_pixel = self.dest == "pixeldrain"
-        is_gc_temp = bool(self.is_shared_gc_temp and not is_gofile and not is_leech and not is_gh_release and not is_buzz and not is_pixel)
+        is_gc_temp = bool(self.is_shared_gc_temp and not is_gofile and not is_leech and not is_gh_release and not is_buzz)
         completed_with_id = [r for r in ok if r.get("status") == "completed" and r.get("id")]
         total_gc_size = sum(int(r.get("size") or 0) for r in completed_with_id)
         can_req_perm = bool(is_gc_temp and completed_with_id and total_gc_size <= PERM_REQ_MAX_BYTES)
@@ -5006,8 +4857,6 @@ class Mirror:
                 text += "Dest  ·  Gofile (Guest Session)\n\nAccess  ·  Public Link\n\n"
             elif is_buzz:
                 text += "Dest  ·  BuzzHeavier\n\nAccess  ·  Public Link\n\n"
-            elif is_pixel:
-                text += "Dest  ·  Pixeldrain\n\nAccess  ·  Public Link\n\n"
             else:
                 text += f"Folder  ·  {html.escape(self.folder_name)}\n\n"
                 if r.get("shared") or is_gc_temp:
@@ -5027,9 +4876,6 @@ class Mirror:
             elif is_buzz:
                 text += f"\n\n<blockquote>{BUZZHEAVIER_NOTICE_HTML}</blockquote>"
                 rows = [[{"text": "▸  Open BuzzHeavier", "url": r["link"], "style": "success"}]]
-            elif is_pixel:
-                text += f"\n\n<blockquote>{PIXELDRAIN_NOTICE_HTML}</blockquote>"
-                rows = [[{"text": "▸  Open Pixeldrain", "url": r["link"], "style": "success"}]]
             else:
                 if is_gc_temp:
                     text += f"\n\n<blockquote>{GC_TEMP_NOTICE_HTML}</blockquote>"
@@ -5054,7 +4900,7 @@ class Mirror:
             )
             dest_line = (
                 "Dest  ·  Gofile (Guest Session)" if is_gofile
-                else ("Dest  ·  BuzzHeavier" if is_buzz else ("Dest  ·  Pixeldrain" if is_pixel else f"Folder  ·  {html.escape(self.folder_name)}"))
+                else ("Dest  ·  BuzzHeavier" if is_buzz else f"Folder  ·  {html.escape(self.folder_name)}")
             )
             tg_line = ""
             if self.tg_sent > 0 or self.tg_skipped > 0 or self.tg_note:
@@ -5070,10 +4916,7 @@ class Mirror:
                 if (is_gofile and ok)
                 else (
                     f"\n\n<blockquote>{BUZZHEAVIER_NOTICE_HTML}</blockquote>" if (is_buzz and ok)
-                    else (
-                        f"\n\n<blockquote>{PIXELDRAIN_NOTICE_HTML}</blockquote>" if (is_pixel and ok)
-                        else (f"\n\n<blockquote>{GC_TEMP_NOTICE_HTML}</blockquote>" if (is_gc_temp and ok) else "")
-                    )
+                    else (f"\n\n<blockquote>{GC_TEMP_NOTICE_HTML}</blockquote>" if (is_gc_temp and ok) else "")
                 )
             )
             footer = (
@@ -5099,7 +4942,7 @@ class Mirror:
             text = header + body + footer
             if is_gofile:
                 kb = {"inline_keyboard": [[{"text": "▸  Open Gofile Folder", "url": self.gofile_link, "style": "success"}]]} if self.gofile_link else None
-            elif is_buzz or is_pixel:
+            elif is_buzz:
                 first_link = next((r.get("link") for r in ok if r.get("link")), "")
                 kb = {"inline_keyboard": [[{"text": "▸  Open First File", "url": first_link, "style": "success"}]]} if first_link else None
             else:
