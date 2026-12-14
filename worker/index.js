@@ -450,7 +450,8 @@ async function handleOAuthCallback(url, env) {
     folderName: existing?.folderName || 'My Drive',
     defaultDest: 'gdrive',
     buttonMode: existing?.buttonMode !== undefined ? existing.buttonMode : true,
-    autoShare: !!existing?.autoShare,
+    autoShare: existing?.autoShareSet ? !!existing.autoShare : true,
+    autoShareSet: !!existing?.autoShareSet,
     conflict: existing?.conflict || 'rename',
     ytQuality: existing?.ytQuality || 'best',
     ytContainer: existing?.ytContainer || 'mp4'
@@ -524,6 +525,13 @@ async function getUserProfile(userId, env) {
   return raw ? JSON.parse(raw) : null;
 }
 
+// Auto Share ("anyone with the link") is ON by default; only an explicit OFF disables it
+// Old profiles stored autoShare:false by default, so only a value the user toggled himself (autoShareSet) counts as a choice
+function isAutoShare(profile) {
+  if (!profile || !profile.autoShareSet) return true;
+  return !!profile.autoShare;
+}
+
 function hasDriveAuth(profile) {
   return !!(profile && profile.refreshToken);
 }
@@ -558,7 +566,7 @@ function getEffectiveProfile(userId, stored) {
     leechAsDoc: !!base.leechAsDoc,
     engine: normalizeEngine(base.engine),
     buttonMode: base.buttonMode !== false,
-    autoShare: !!base.autoShare,
+    autoShare: isAutoShare(base),
     conflict: base.conflict || 'rename',
     ytQuality: base.ytQuality || 'best',
     ytContainer: base.ytContainer || 'mp4'
@@ -2114,7 +2122,7 @@ async function resolveMirrorContext(chatType, chatId, actorUserId, chatRecord, e
         : (dest === 'telegram' ? 'Telegram (Leech)' : (dest === 'gofile' ? 'Gofile (Guest)' : (dest === 'buzzheavier' ? 'BuzzHeavier' : (profile.folderName || 'My Drive')))),
       driveFolderId: profile.folderId || 'root',
       driveFolderName: profile.folderName || 'My Drive',
-      share: (dest === 'telegram' || dest === 'ghrelease') ? false : !!profile.autoShare
+      share: (dest === 'telegram' || dest === 'ghrelease') ? false : isAutoShare(profile)
     };
   }
 
@@ -3727,7 +3735,8 @@ async function startTaskFromTelegramMedia(msg, tgMedia, env, ctx = {}) {
     return;
   }
 
-  const sent = await sendMessage(chatId, buildTaskMenuMessage(task), env, buildTaskMenuKeyboard(task), replyToMsgId, threadId);
+  const first = buildFirstScreen(task, profile, !!forceMenu);
+  const sent = await sendMessage(chatId, first.text, env, first.kb, replyToMsgId, threadId);
   task.menuMsgId = sent?.result?.message_id;
   await getStore(env).put(`task:${taskId}`, JSON.stringify(task), { expirationTtl: 7200 });
 }
@@ -4150,8 +4159,9 @@ async function startTaskFromUrls(chatId, userId, username, replyToMsgId, urls, e
     return;
   }
 
-  const menuText = buildTaskMenuMessage(task);
-  const menuKb = buildTaskMenuKeyboard(task);
+  const first = buildFirstScreen(task, profile, !!forceMenu);
+  const menuText = first.text;
+  const menuKb = first.kb;
 
   if (checkingMsgId) {
     await editMessage(chatId, checkingMsgId, menuText, env, menuKb);
@@ -4545,8 +4555,11 @@ function buildDestPickerMessage(task, avail) {
     if (d.key === 'gdrive' && !avail.userHasDrive && avail.canUseSharedGc) label = 'Group Drive (5-Day Temp)';
     return `${d.icon} <b>${label}</b>  ·  ${status}`;
   });
+  const what = task.batch ? `${(task.items || []).length} links` : (task.detectedName || task.customName || '');
+  const whatLine = what ? `<code>${escapeHtml(truncate(String(what), 56))}</code>\n\n` : '';
   return (
     `📍 <b>Select Destination</b>\n\n` +
+    whatLine +
     `Total Destinations  ·  <code>${DEST_META.length}</code>  (<code>${readyCount}</code> ready)\n\n` +
     `${lines.join('\n')}\n\n` +
     `<i>Tap a destination below to switch. 🔒 = account not connected yet.</i>`
@@ -4569,6 +4582,15 @@ function buildDestPickerKeyboard(task, avail) {
   for (let i = 0; i < btns.length; i += 2) rows.push(btns.slice(i, i + 2));
   rows.push([{ text: '↩️ Back', callback_data: `tm_back:${tid}`, style: 'primary' }]);
   return { inline_keyboard: rows };
+}
+
+// /m and /mirror open on the destination list; every other entry point keeps the options menu
+function buildFirstScreen(task, profile, destFirst) {
+  if (destFirst) {
+    const avail = getDestAvailability(task, profile);
+    return { text: buildDestPickerMessage(task, avail), kb: buildDestPickerKeyboard(task, avail) };
+  }
+  return { text: buildTaskMenuMessage(task), kb: buildTaskMenuKeyboard(task) };
 }
 
 async function applyTaskDest(task, nextDest, profile, userId, avail, env) {
@@ -6033,7 +6055,8 @@ async function handleCallbackQuery(cb, env) {
       return;
     }
     if (data === 'cfg_toggle_share') {
-      profile.autoShare = !profile.autoShare;
+      profile.autoShare = !isAutoShare(profile);
+      profile.autoShareSet = true;
       await saveUserProfile(userId, profile, env);
       await answerCb(cb.id, `Auto Share: ${profile.autoShare ? 'ON' : 'OFF'}`, false, env);
       await sendSettingsMenu(chatId, userId, profile, msgId, env, threadId);
@@ -7002,7 +7025,7 @@ async function sendStartScreen(chatId, userId, username, env, opts = {}) {
     `Upload Folder  ·  ${escapeHtml(profile.folderName || 'My Drive')}` +
     `${ghSummary}\n\n` +
     `Options Menu  ·  ${profile.buttonMode !== false ? 'Enabled' : 'Disabled'}\n\n` +
-    `Auto Share  ·  ${profile.autoShare ? 'Enabled' : 'Disabled'}    Duplicate  ·  ${conflictLabel(profile.conflict || 'rename')}\n\n` +
+    `Auto Share  ·  ${isAutoShare(profile) ? 'Enabled' : 'Disabled'}    Duplicate  ·  ${conflictLabel(profile.conflict || 'rename')}\n\n` +
     `${osNote}\n\n` +
     `<b>Commands</b>\n\n` +
     `<code>/m &lt;link&gt;</code> — Mirror URLs, Drive links, Telegram files, or <code>t.me</code> links\n\n` +
