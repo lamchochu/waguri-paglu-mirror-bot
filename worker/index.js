@@ -196,6 +196,9 @@ const GC_TEMP_NOTICE_HTML =
 const BUZZHEAVIER_NOTICE_HTML =
   `⚠ <b>Temporary Storage (BuzzHeavier):</b> Anonymous uploads may be removed after a period of inactivity. ` +
   `Keep a copy of the original source, or /login with your personal Google Drive for permanent storage.`;
+const PIXELDRAIN_NOTICE_HTML =
+  `⚠ <b>Temporary Storage (Pixeldrain):</b> Anonymous uploads may be removed after a period of inactivity. ` +
+  `Keep a copy of the original source, or /login with your personal Google Drive for permanent storage.`;
 const GOFILE_NOTICE_HTML =
   `⚠ <b>Temporary Storage (Gofile):</b> Files are deleted after <b>100 GB download quota</b> or <b>10 days of inactivity</b>. ` +
   `Re-mirror from the original source to renew, or /login with your personal Google Drive for permanent storage.`;
@@ -544,7 +547,7 @@ function getEffectiveProfile(userId, stored) {
   const base = stored || {};
   const hasDrive = hasDriveAuth(base);
   const hasGithub = hasGithubAuth(base);
-  const allowedDests = new Set(['gofile', 'telegram', 'buzzheavier']);
+  const allowedDests = new Set(['gofile', 'telegram', 'buzzheavier', 'pixeldrain']);
   if (hasDrive) allowedDests.add('gdrive');
   if (hasGithub) allowedDests.add('ghrelease');
   const defaultDest = allowedDests.has(base.defaultDest)
@@ -1209,6 +1212,7 @@ function conflictLabel(policy) {
 function buildTaskMenuMessage(task) {
   const isGofile = task.dest === 'gofile';
   const isBuzz = task.dest === 'buzzheavier';
+  const isPixel = task.dest === 'pixeldrain';
   const isLeech = task.dest === 'telegram';
   const isGhRelease = task.dest === 'ghrelease';
   let extras = '';
@@ -1281,7 +1285,7 @@ function buildTaskMenuMessage(task) {
     extras += `\n✓ <b>GitHub Account:</b> <code>@${escapeHtml(task.ghUser || 'connected')}</code>`;
     extras += `\n✓ <b>Repository:</b> ${task.ghRepo ? `<code>${escapeHtml(task.ghRepo)}</code>` : '<i>Tap Select Repo below</i>'}`;
   }
-  if (!isGofile && !isBuzz && !isLeech && !isGhRelease) {
+  if (!isGofile && !isBuzz && !isPixel && !isLeech && !isGhRelease) {
     if (task.share) {
       extras += `\n✓ <b>Share:</b> Anyone with link`;
     }
@@ -1302,6 +1306,8 @@ function buildTaskMenuMessage(task) {
         ? `✓ <b>Destination:</b> Gofile (New Guest Account)`
         : isBuzz
         ? `✓ <b>Destination:</b> BuzzHeavier (Anonymous Upload)`
+        : isPixel
+        ? `✓ <b>Destination:</b> Pixeldrain (Anonymous Upload)`
         : task.isSharedGcTemp
           ? `✓ <b>Destination:</b> Shared Group Drive (5-Day Temp)`
           : `✓ <b>Custom Upload:</b> ${escapeHtml(task.folderName || 'My Drive')}`;
@@ -1322,6 +1328,8 @@ function buildTaskMenuMessage(task) {
         ? `\n\n<blockquote>${GOFILE_NOTICE_HTML}</blockquote>`
         : isBuzz
         ? `\n\n<blockquote>${BUZZHEAVIER_NOTICE_HTML}</blockquote>`
+        : isPixel
+        ? `\n\n<blockquote>${PIXELDRAIN_NOTICE_HTML}</blockquote>`
         : task.isSharedGcTemp
           ? `\n\n<blockquote>${GC_TEMP_NOTICE_HTML}</blockquote>`
           : '';
@@ -1337,6 +1345,7 @@ function buildTaskMenuKeyboard(task) {
   const tid = task.taskId;
   const isGofile = task.dest === 'gofile';
   const isBuzz = task.dest === 'buzzheavier';
+  const isPixel = task.dest === 'pixeldrain';
   const isLeech = task.dest === 'telegram';
   const isGhRelease = task.dest === 'ghrelease';
   const extLabel = task.mode === 'extract' ? '✓ Extract' : 'Extract';
@@ -1358,6 +1367,8 @@ function buildTaskMenuKeyboard(task) {
         ? '☁️ Dest: Gofile (Temp)'
         : isBuzz
           ? '☁️ Dest: BuzzHeavier'
+          : isPixel
+          ? '☁️ Dest: Pixeldrain'
           : task.isSharedGcTemp
           ? '☁️ Dest: GC Drive (5d)'
           : '☁️ Dest: Google Drive';
@@ -1381,7 +1392,7 @@ function buildTaskMenuKeyboard(task) {
     } else {
       rows.push([{ text: `📦 Repo: ${repoShort}`, callback_data: `tm_ghrepo:${tid}`, style: task.ghRepo ? 'success' : 'primary' }]);
     }
-  } else if (isLeech || isGofile || isBuzz || task.isSharedGcTemp) {
+  } else if (isLeech || isGofile || isBuzz || isPixel || task.isSharedGcTemp) {
     if (canRename) {
       rows.push([
         { text: renLabel, callback_data: `tm_ren:${tid}` },
@@ -1494,7 +1505,7 @@ function buildTaskMenuKeyboard(task) {
     }
   }
 
-  if (!isGofile && !isBuzz && !isLeech && !isGhRelease) {
+  if (!isGofile && !isBuzz && !isPixel && !isLeech && !isGhRelease) {
     if (task.isSharedGcTemp) {
       rows.push([{ text: confText, callback_data: `tm_confmenu:${tid}` }]);
     } else {
@@ -2106,7 +2117,9 @@ async function resolveMirrorContext(chatType, chatId, actorUserId, chatRecord, e
         ? 'ghrelease'
         : profile.defaultDest === 'buzzheavier'
           ? 'buzzheavier'
-          : (hasDrive ? (profile.defaultDest === 'gofile' ? 'gofile' : 'gdrive') : 'gofile');
+          : profile.defaultDest === 'pixeldrain'
+            ? 'pixeldrain'
+            : (hasDrive ? (profile.defaultDest === 'gofile' ? 'gofile' : 'gdrive') : 'gofile');
     return {
       credUserId: String(uid),
       profile,
@@ -2119,7 +2132,7 @@ async function resolveMirrorContext(chatType, chatId, actorUserId, chatRecord, e
       folderId: (dest === 'gdrive') ? (profile.folderId || 'root') : '',
       folderName: dest === 'ghrelease'
         ? (userGhRepo || 'GitHub Release')
-        : (dest === 'telegram' ? 'Telegram (Leech)' : (dest === 'gofile' ? 'Gofile (Guest)' : (dest === 'buzzheavier' ? 'BuzzHeavier' : (profile.folderName || 'My Drive')))),
+        : (dest === 'telegram' ? 'Telegram (Leech)' : (dest === 'gofile' ? 'Gofile (Guest)' : (dest === 'buzzheavier' ? 'BuzzHeavier' : (dest === 'pixeldrain' ? 'Pixeldrain' : (profile.folderName || 'My Drive'))))),
       driveFolderId: profile.folderId || 'root',
       driveFolderName: profile.folderName || 'My Drive',
       share: (dest === 'telegram' || dest === 'ghrelease') ? false : isAutoShare(profile)
@@ -2130,7 +2143,7 @@ async function resolveMirrorContext(chatType, chatId, actorUserId, chatRecord, e
   const credOwnerId = String(chatRecord?.credOwnerId || getOwnerId(env));
   const ownerToken = await getValidAccessToken(credOwnerId, env);
   const userEff = getEffectiveProfile(actorUserId || credOwnerId, storedUser);
-  if (!isChannel && (storedUser?.defaultDest === 'telegram' || storedUser?.defaultDest === 'buzzheavier' || (storedUser?.defaultDest === 'ghrelease' && userHasGh))) {
+  if (!isChannel && (storedUser?.defaultDest === 'telegram' || storedUser?.defaultDest === 'buzzheavier' || storedUser?.defaultDest === 'pixeldrain' || (storedUser?.defaultDest === 'ghrelease' && userHasGh))) {
     const chosenDest = storedUser.defaultDest;
     let driveFolderId = '';
     let driveFolderName = '';
@@ -2151,7 +2164,7 @@ async function resolveMirrorContext(chatType, chatId, actorUserId, chatRecord, e
       dest: chosenDest,
       isSharedGcTemp: false,
       folderId: '',
-      folderName: chosenDest === 'ghrelease' ? (userGhRepo || 'GitHub Release') : (chosenDest === 'buzzheavier' ? 'BuzzHeavier' : 'Telegram (Leech)'),
+      folderName: chosenDest === 'ghrelease' ? (userGhRepo || 'GitHub Release') : (chosenDest === 'buzzheavier' ? 'BuzzHeavier' : (chosenDest === 'pixeldrain' ? 'Pixeldrain' : 'Telegram (Leech)')),
       driveFolderId,
       driveFolderName,
       share: false
@@ -4241,7 +4254,7 @@ async function handleUserPromptInput(chatId, userId, text, promptState, msgId, e
     }
     const task = JSON.parse(raw);
     task.customName = text.replace(/[/\\?%*:|"<>]/g, '_').trim();
-    if (!task.batch && task.customName && task.dest !== 'gofile' && task.dest !== 'buzzheavier') {
+    if (!task.batch && task.customName && task.dest !== 'gofile' && task.dest !== 'buzzheavier' && task.dest !== 'pixeldrain') {
       const accessToken = await getValidAccessToken(task.credUserId || userId, env);
       if (accessToken) {
         const existing = await findDriveExisting(accessToken, task.folderId || 'root', task.customName);
@@ -4521,6 +4534,7 @@ const DEST_META = [
   { key: 'gdrive', icon: '☁️', label: 'Google Drive', need: '/login' },
   { key: 'gofile', icon: '☁️', label: 'Gofile (Temp)', need: '' },
   { key: 'buzzheavier', icon: '☁️', label: 'BuzzHeavier', need: '' },
+  { key: 'pixeldrain', icon: '☁️', label: 'Pixeldrain', need: '' },
   { key: 'ghrelease', icon: '🐙', label: 'GitHub Release', need: '/ghlogin' },
   { key: 'telegram', icon: '📤', label: 'Telegram (Leech)', need: '' }
 ];
@@ -4537,6 +4551,7 @@ function getDestAvailability(task, profile) {
       gdrive: userHasDrive || canUseSharedGc,
       gofile: true,
       buzzheavier: true,
+      pixeldrain: true,
       ghrelease: userHasGh,
       telegram: true
     }
@@ -4635,6 +4650,17 @@ async function applyTaskDest(task, nextDest, profile, userId, avail, env) {
     }
     task.folderId = '';
     task.folderName = 'BuzzHeavier';
+    task.share = false;
+    task.duplicateExists = false;
+  } else if (nextDest === 'pixeldrain') {
+    task.dest = 'pixeldrain';
+    task.isSharedGcTemp = false;
+    if (avail.userHasDrive && task.folderId && task.folderId !== '') {
+      task.driveFolderId = task.folderId;
+      task.driveFolderName = task.folderName || profile?.folderName || 'My Drive';
+    }
+    task.folderId = '';
+    task.folderName = 'Pixeldrain';
     task.share = false;
     task.duplicateExists = false;
   } else if (nextDest === 'telegram') {
@@ -6009,7 +6035,7 @@ async function handleCallbackQuery(cb, env) {
     if (data === 'cfg_toggle_dest') {
       const order = [];
       if (hasDriveAuth(stored)) order.push('gdrive');
-      order.push('gofile', 'buzzheavier', 'telegram');
+      order.push('gofile', 'buzzheavier', 'pixeldrain', 'telegram');
       if (hasGithubAuth(stored)) order.push('ghrelease');
       const curIdx = order.indexOf(profile.defaultDest);
       profile.defaultDest = order[(curIdx + 1) % order.length];
@@ -6018,7 +6044,7 @@ async function handleCallbackQuery(cb, env) {
         ? 'GitHub Release'
         : profile.defaultDest === 'telegram'
           ? 'Telegram (Leech)'
-          : (profile.defaultDest === 'gofile' ? 'Gofile (Temp)' : (profile.defaultDest === 'buzzheavier' ? 'BuzzHeavier' : 'Google Drive'));
+          : (profile.defaultDest === 'gofile' ? 'Gofile (Temp)' : (profile.defaultDest === 'buzzheavier' ? 'BuzzHeavier' : (profile.defaultDest === 'pixeldrain' ? 'Pixeldrain' : 'Google Drive')));
       await answerCb(cb.id, `Default Dest: ${label}`, false, env);
       await sendSettingsMenu(chatId, userId, profile, msgId, env, threadId);
       return;
@@ -6184,12 +6210,13 @@ async function handleCallbackQuery(cb, env) {
 async function launchMirrorTask(task, env) {
   const { chatId, userId, taskId, menuMsgId } = task;
   const credUserId = String(task.credUserId || userId);
-  const dest = ['gofile', 'telegram', 'ghrelease', 'buzzheavier'].includes(task.dest) ? task.dest : 'gdrive';
+  const dest = ['gofile', 'telegram', 'ghrelease', 'buzzheavier', 'pixeldrain'].includes(task.dest) ? task.dest : 'gdrive';
   const isGofile = dest === 'gofile';
   const isBuzz = dest === 'buzzheavier';
+  const isPixel = dest === 'pixeldrain';
   const isLeech = dest === 'telegram';
   const isGhRelease = dest === 'ghrelease';
-  const needsDrive = !isGofile && !isBuzz && !isLeech && !isGhRelease;
+  const needsDrive = !isGofile && !isBuzz && !isPixel && !isLeech && !isGhRelease;
 
   let ghProfile = null;
   if (isGhRelease) {
@@ -6292,6 +6319,8 @@ async function launchMirrorTask(task, env) {
         ? `├ Dest : Gofile (Fresh Guest)\n├ Quota : <code>100GB DL / 10d idle</code>\n`
         : isBuzz
         ? `├ Dest : BuzzHeavier (Anonymous)\n`
+        : isPixel
+        ? `├ Dest : Pixeldrain (Anonymous)\n`
         : `├ Folder : ${escapeHtml(task.isSharedGcTemp ? 'GC Shared (5-Day Temp)' : task.folderName)}\n├ Drive Free : <code>${freeDriveStr}</code>\n`;
 
   const userRole = task.userRole || await getUserRoleTag(userId, !!task.isChannel, env);
@@ -6360,14 +6389,14 @@ async function launchMirrorTask(task, env) {
     ghPrerelease: isGhRelease ? !!task.ghPrerelease : false,
     ghDraft: isGhRelease ? !!task.ghDraft : false,
     ghGenerateNotes: isGhRelease ? !!task.ghGenerateNotes : false,
-    folderId: (isGofile || isBuzz || isLeech || isGhRelease) ? '' : task.folderId,
+    folderId: (isGofile || isBuzz || isPixel || isLeech || isGhRelease) ? '' : task.folderId,
     folderName: isGhRelease
       ? (task.ghRepo || 'GitHub Release')
-      : (isLeech ? 'Telegram (Leech)' : (isGofile ? 'Gofile (Guest)' : (isBuzz ? 'BuzzHeavier' : task.folderName))),
+      : (isLeech ? 'Telegram (Leech)' : (isGofile ? 'Gofile (Guest)' : (isBuzz ? 'BuzzHeavier' : (isPixel ? 'Pixeldrain' : task.folderName)))),
     mode: task.mode,
     selectFilter: task.selectFilter,
     archivePassword: task.archivePassword || '',
-    share: (isLeech || isGhRelease || isBuzz) ? false : (task.isSharedGcTemp ? true : !!task.share),
+    share: (isLeech || isGhRelease || isBuzz || isPixel) ? false : (task.isSharedGcTemp ? true : !!task.share),
     conflict: task.conflict || 'rename',
     isYtdl: !!task.isYtdl,
     ytQuality: task.ytQuality || 'best',
@@ -6630,7 +6659,7 @@ async function handleInternalRunner(request, path, env) {
       job.status = 'running';
       await getStore(env).put(`job:${jobId}`, JSON.stringify(job), { expirationTtl: 25200 });
     }
-    const needsDrive = !['gofile', 'telegram', 'ghrelease', 'buzzheavier'].includes(job.dest);
+    const needsDrive = !['gofile', 'telegram', 'ghrelease', 'buzzheavier', 'pixeldrain'].includes(job.dest);
     const tokenInfo = needsDrive ? await getValidTokenInfo(credUid, env, false) : null;
     if (needsDrive && !tokenInfo) {
       return jsonResponse({ ok: false, error: 'Could not mint Google access token for user' }, 400);
@@ -6920,7 +6949,7 @@ async function sendActiveTasks(chatId, userId, env, _filterChatId = null, thread
         ? `GitHub (${j.ghRepo || 'Release'})`
         : j.dest === 'telegram'
           ? 'Telegram (Leech)'
-          : (j.dest === 'gofile' ? 'Gofile (Guest)' : (j.dest === 'buzzheavier' ? 'BuzzHeavier' : (j.isSharedGcTemp ? 'GC Shared (5-Day Temp)' : (j.folderName || 'My Drive'))))
+          : (j.dest === 'gofile' ? 'Gofile (Guest)' : (j.dest === 'buzzheavier' ? 'BuzzHeavier' : (j.dest === 'pixeldrain' ? 'Pixeldrain' : (j.isSharedGcTemp ? 'GC Shared (5-Day Temp)' : (j.folderName || 'My Drive')))))
     );
 
     const cardText = j.lastCardHtml || (
@@ -6980,11 +7009,11 @@ async function sendStartScreen(chatId, userId, username, env, opts = {}) {
 
   if (!hasDriveAuth(stored)) {
     const gcInfo = isGroup
-      ? `Default GC Dest  ·  <b>${profile.defaultDest === 'ghrelease' ? 'GitHub Release' : (profile.defaultDest === 'telegram' ? 'Telegram (Leech)' : (profile.defaultDest === 'buzzheavier' ? 'BuzzHeavier' : 'Shared Group Drive (5-Day Auto-Delete)'))}</b>${ghSummary}\n\n<i>Tip: Run /login for personal Drive or /ghlogin for GitHub Releases.</i>\n\n`
-      : `Destination  ·  <b>${profile.defaultDest === 'ghrelease' ? 'GitHub Release' : (profile.defaultDest === 'telegram' ? 'Telegram (Leech)' : (profile.defaultDest === 'buzzheavier' ? 'BuzzHeavier (No Login Required)' : 'Gofile (No Login Required)'))}</b>${ghSummary}\n\n`;
+      ? `Default GC Dest  ·  <b>${profile.defaultDest === 'ghrelease' ? 'GitHub Release' : (profile.defaultDest === 'telegram' ? 'Telegram (Leech)' : (profile.defaultDest === 'buzzheavier' ? 'BuzzHeavier' : (profile.defaultDest === 'pixeldrain' ? 'Pixeldrain' : 'Shared Group Drive (5-Day Auto-Delete)')))}</b>${ghSummary}\n\n<i>Tip: Run /login for personal Drive or /ghlogin for GitHub Releases.</i>\n\n`
+      : `Destination  ·  <b>${profile.defaultDest === 'ghrelease' ? 'GitHub Release' : (profile.defaultDest === 'telegram' ? 'Telegram (Leech)' : (profile.defaultDest === 'buzzheavier' ? 'BuzzHeavier (No Login Required)' : (profile.defaultDest === 'pixeldrain' ? 'Pixeldrain (No Login Required)' : 'Gofile (No Login Required)')))}</b>${ghSummary}\n\n`;
     const text =
       `<blockquote><b>Cloud Mirror &amp; Leech Engine</b>\n\n` +
-      `Free On-Demand Mirroring &amp; Leeching (Telegram + Gofile + BuzzHeavier + GitHub Release + Google Drive)</blockquote>\n\n` +
+      `Free On-Demand Mirroring &amp; Leeching (Telegram + Gofile + BuzzHeavier + Pixeldrain + GitHub Release + Google Drive)</blockquote>\n\n` +
       gcInfo +
       `Bandwidth  ·  Up to <code>1.8 Gbps</code> (16x Aria2c)\n\n` +
       `Features  ·  Direct URLs · Telegram Files (&lt;4GB) · GitHub Releases · Auto Split (&gt;2GB) · yt-dlp · Batch · Extract · ZIP\n\n` +
@@ -7017,7 +7046,7 @@ async function sendStartScreen(chatId, userId, username, env, opts = {}) {
     ? `GitHub Release (${profile.ghRepo || 'No repo picked'})`
     : profile.defaultDest === 'telegram'
       ? 'Telegram (Leech)'
-      : (profile.defaultDest === 'gofile' ? 'Gofile (Temp Guest)' : (profile.defaultDest === 'buzzheavier' ? 'BuzzHeavier (Anonymous)' : 'Google Drive (Permanent)'));
+      : (profile.defaultDest === 'gofile' ? 'Gofile (Temp Guest)' : (profile.defaultDest === 'buzzheavier' ? 'BuzzHeavier (Anonymous)' : (profile.defaultDest === 'pixeldrain' ? 'Pixeldrain (Anonymous)' : 'Google Drive (Permanent)')));
   const text =
     `<blockquote><b>Cloud Mirror &amp; Leech Engine</b>\n\n` +
     `<code>${escapeHtml(profile.email)}</code></blockquote>\n\n` +
@@ -7120,7 +7149,7 @@ async function sendSettingsMenu(chatId, userId, profile, editMsgId, env, threadI
     ? `GitHub Release (${eff.ghRepo || 'No repo picked'})`
     : eff.defaultDest === 'telegram'
       ? 'Telegram (Leech to Chat)'
-      : (eff.defaultDest === 'gofile' ? 'Gofile (Temp · Fresh Guest)' : (eff.defaultDest === 'buzzheavier' ? 'BuzzHeavier (Anonymous)' : 'Google Drive (Permanent)'));
+      : (eff.defaultDest === 'gofile' ? 'Gofile (Temp · Fresh Guest)' : (eff.defaultDest === 'buzzheavier' ? 'BuzzHeavier (Anonymous)' : (eff.defaultDest === 'pixeldrain' ? 'Pixeldrain (Anonymous)' : 'Google Drive (Permanent)')));
   const leechModeStr = eff.leechAsDoc ? 'Document (Original File)' : 'Media (Stream Video / Audio)';
   const acctLine = hasDrive ? `<code>${escapeHtml(eff.email)}</code>` : `<i>Guest Mode (No Google Drive Linked)</i>`;
   const ghLine = hasGithub
@@ -7145,7 +7174,7 @@ async function sendSettingsMenu(chatId, userId, profile, editMsgId, env, threadI
     ? 'GitHub Release'
     : eff.defaultDest === 'telegram'
       ? 'Telegram (Leech)'
-      : (eff.defaultDest === 'gofile' ? 'Gofile' : (eff.defaultDest === 'buzzheavier' ? 'BuzzHeavier' : 'Google Drive'));
+      : (eff.defaultDest === 'gofile' ? 'Gofile' : (eff.defaultDest === 'buzzheavier' ? 'BuzzHeavier' : (eff.defaultDest === 'pixeldrain' ? 'Pixeldrain' : 'Google Drive')));
   const rows = [];
   rows.push([
     { text: `Dest: ${destBtnLabel}`, callback_data: 'cfg_toggle_dest', style: 'primary' },
