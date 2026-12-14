@@ -106,8 +106,8 @@ PIXELDRAIN_SITE = "https://pixeldrain.com"
 PIXELDRAIN_API_KEY = (os.environ.get("PIXELDRAIN_API_KEY") or "").strip()
 # Optional "speed bypass" link template shown as an extra button when the user turns on
 # Speed Bypass for a Pixeldrain mirror. Placeholders: {id} (file id) and {url} (normal link).
-# Default: https://cdn.pixeldrain.eu.cc/{id}  (override with the PIXELDRAIN_FAST_URL Actions variable)
-PIXELDRAIN_FAST_URL = (os.environ.get("PIXELDRAIN_FAST_URL") or "https://cdn.pixeldrain.eu.cc/{id}").strip()
+# Default: https://cdn.pixeldrain.eu.cc/{id}?download  (override with the PIXELDRAIN_FAST_URL Actions variable)
+PIXELDRAIN_FAST_URL = (os.environ.get("PIXELDRAIN_FAST_URL") or "https://cdn.pixeldrain.eu.cc/{id}?download").strip()
 PIXELDRAIN_NOTICE_HTML = (
     "⚠ <b>Temporary Storage (Pixeldrain):</b> Anonymous uploads may be removed after a period of inactivity. "
     "Keep a copy of the original source, or /login with your personal Google Drive for permanent storage."
