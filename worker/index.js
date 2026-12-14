@@ -3243,8 +3243,9 @@ async function handleTelegramUpdate(update, env) {
   let replySrc = msg.reply_to_message || null;
   if (!extractTelegramMedia(replySrc, true) && !extractUrlsFromMessage(replySrc).length && msg.external_reply) {
     const ext = msg.external_reply;
-    const extMsgId = ext.message_id || msg.reply_to_message?.message_id;
-    if (extMsgId) replySrc = { ...ext, message_id: extMsgId, chat: ext.chat || msg.chat };
+    const extMsgId = ext.message_id || msg.reply_to_message?.message_id || undefined;
+    // external_reply often has no message_id; the file_id is enough (the runner downloads by file_id)
+    replySrc = { ...ext, message_id: extMsgId, chat: ext.chat || msg.chat };
   }
 
   if (!urls.length && (isMCmd || isYtCmd || isLCmd) && replySrc) {
@@ -3543,7 +3544,7 @@ async function startTaskFromTelegramMedia(msg, tgMedia, env, ctx = {}) {
     threadId,
     replyToMsgId,
     menuMsgId: null,
-    fileUrl: `tg://${tgMedia.chatId}/${tgMedia.messageId}`,
+    fileUrl: `tg://${tgMedia.chatId}/${tgMedia.messageId || 'file'}`,
     items: [tgMedia],
     batch: false,
     isDrive: false,
