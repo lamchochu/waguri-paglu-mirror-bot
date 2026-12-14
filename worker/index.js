@@ -2680,9 +2680,9 @@ async function ensureChatCommands(chatId, env) {
   if (r?.ok) await store.put(key, '1', { expirationTtl: 3 * 86400 });
 }
 
-async function getBotMe(env) {
+async function getBotMe(env, fresh = false) {
   const store = getStore(env);
-  const cached = await store.get('cfg:bot_me');
+  const cached = fresh ? null : await store.get('cfg:bot_me');
   if (cached) {
     try { return JSON.parse(cached); } catch (_) {}
   }
@@ -2702,11 +2702,13 @@ async function getBotUsername(env) {
 // When Privacy Mode is ON and the bot is not an admin, Telegram never shows it plain files/links in groups
 async function getGroupPrivacyNote(chatId, env) {
   try {
-    const me = await getBotMe(env);
-    if (me.canReadAll) return '';
-    const r = await tgCall('getChatMember', { chat_id: chatId, user_id: Number(getBotId(env)) }, env);
-    const st = r?.result?.status;
-    if (st === 'administrator' || st === 'creator') return '';
+    const me = await getBotMe(env, true); // never trust a cached value here: the owner may have just changed Privacy Mode
+    const r0 = await tgCall('getChatMember', { chat_id: chatId, user_id: Number(getBotId(env)) }, env);
+    const st0 = r0?.result?.status;
+    if (st0 === 'administrator' || st0 === 'creator') return '';
+    if (me.canReadAll) {
+      return `\n\nℹ️ <i>Sent a file just before this? If Privacy Mode was changed recently, remove me from this group and add me again once — Telegram applies the change only after that.</i>`;
+    }
     return (
       `\n\n⚠️ <b>I can't see plain files/links in this group</b> (Privacy Mode is ON and I'm not an admin).\n` +
       `• <b>Reply</b> <code>/m</code> or <code>/l</code> directly to the file/link, or put the command in the file's caption.\n` +
