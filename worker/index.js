@@ -334,7 +334,10 @@ export default {
   async scheduled(event, env, ctx) {
     const tasks = [];
     if (!event?.cron || event.cron === '0 */6 * * *') {
-      tasks.push(runGcExpiryCleanup(env));
+      tasks.push((async () => {
+        await runGcExpiryCleanup(env);
+        await sweepGcTempFolder(env);
+      })());
       tasks.push(ensureBotCommands(env, true));
     }
     if (!event?.cron || event.cron === '30 18 * * *') {
@@ -2368,6 +2371,62 @@ async function runGcExpiryCleanup(env) {
 
   if (kept.length !== idx.length) {
     await saveGcExpIndex(kept, env);
+  }
+}
+
+
+// Safety net: delete everything in the owner's GC_Temp_5Days folder that is older than 5 days,
+// no matter how it got there (tracked records only cover uploads made through the group flow).
+// Disable by setting the Worker variable GC_FOLDER_SWEEP = "0".
+async function sweepGcTempFolder(env) {
+  if (String(env.GC_FOLDER_SWEEP || '').trim() === '0') return;
+  const ownerId = getOwnerId(env);
+  const token = await getValidAccessToken(ownerId, env);
+  if (!token) return;
+
+  // Locate the folder WITHOUT creating it
+  let folderId = '';
+  const cachedRaw = await getStore(env).get('gc_temp_folder');
+  if (cachedRaw) {
+    try { folderId = JSON.parse(cachedRaw)?.folderId || ''; } catch (_) {}
+  }
+  if (!folderId) {
+    const found = await findDriveExisting(token, 'root', GC_TEMP_FOLDER_NAME);
+    folderId = found.find(f => f.mimeType === FOLDER_MIME)?.id || '';
+  }
+  if (!folderId) return;
+
+  const cutoff = Date.now() - GC_TEMP_TTL_MS;
+  const params = new URLSearchParams({
+    q: `'${folderId}' in parents and trashed = false and createdTime < '${new Date(cutoff).toISOString()}'`,
+    fields: 'files(id,name,mimeType,createdTime,modifiedTime)',
+    pageSize: '40',
+    orderBy: 'createdTime',
+    supportsAllDrives: 'true',
+    includeItemsFromAllDrives: 'true'
+  });
+  const res = await fetch(`https://www.googleapis.com/drive/v3/files?${params.toString()}`, {
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  if (!res.ok) return;
+  const items = (await res.json()).files || [];
+
+  const deleted = [];
+  for (const f of items.slice(0, 30)) {
+    // A folder that still had activity within the last 5 days is left alone
+    if (f.mimeType === FOLDER_MIME && Date.parse(f.modifiedTime || '') > cutoff) continue;
+    if (await deleteDriveItemPermanently(token, f.id)) deleted.push(f.name || f.id);
+  }
+
+  if (deleted.length) {
+    const shown = deleted.slice(0, 10).map(n => `• <code>${escapeHtml(String(n).slice(0, 60))}</code>`).join('\n');
+    const more = deleted.length > 10 ? `\n…and ${deleted.length - 10} more` : '';
+    await sendMessage(
+      ownerId,
+      `<blockquote><b>🧹 ${escapeHtml(GC_TEMP_FOLDER_NAME)} cleanup</b></blockquote>\n\n` +
+        `Deleted <code>${deleted.length}</code> item(s) older than 5 days:\n${shown}${more}`,
+      env
+    ).catch(() => {});
   }
 }
 
