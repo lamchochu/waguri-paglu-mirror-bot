@@ -106,8 +106,8 @@ PIXELDRAIN_SITE = "https://pixeldrain.com"
 PIXELDRAIN_API_KEY = (os.environ.get("PIXELDRAIN_API_KEY") or "").strip()
 # Optional "speed bypass" link template shown as an extra button when the user turns on
 # Speed Bypass for a Pixeldrain mirror. Placeholders: {id} (file id) and {url} (normal link).
-# Example: https://your-bypass-host.example/{id}   (leave empty to disable the extra button)
-PIXELDRAIN_FAST_URL = (os.environ.get("PIXELDRAIN_FAST_URL") or "").strip()
+# Default: https://cdn.pixeldrain.eu.cc/{id}  (override with the PIXELDRAIN_FAST_URL Actions variable)
+PIXELDRAIN_FAST_URL = (os.environ.get("PIXELDRAIN_FAST_URL") or "https://cdn.pixeldrain.eu.cc/{id}").strip()
 PIXELDRAIN_NOTICE_HTML = (
     "⚠ <b>Temporary Storage (Pixeldrain):</b> Anonymous uploads may be removed after a period of inactivity. "
     "Keep a copy of the original source, or /login with your personal Google Drive for permanent storage."
@@ -2566,6 +2566,11 @@ class Mirror:
             except Exception:
                 parsed = {}
             fid = parsed.get("id") if isinstance(parsed, dict) else None
+            if resp.status in (401, 403) and not PIXELDRAIN_API_KEY:
+                raise PermissionError(
+                    "Pixeldrain now requires an API key for uploads. Add a GitHub Actions secret "
+                    "PIXELDRAIN_API_KEY (free key from pixeldrain.com/user/api_keys)."
+                )
             if not (200 <= resp.status < 300) or not fid:
                 msg = ""
                 if isinstance(parsed, dict):
@@ -2583,7 +2588,7 @@ class Mirror:
         for attempt in range(3):
             try:
                 return self._pixel_upload_once(local, label=label)
-            except InterruptedError:
+            except (InterruptedError, PermissionError):
                 raise
             except Exception as e:
                 last_err = e
