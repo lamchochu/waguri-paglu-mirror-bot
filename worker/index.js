@@ -1268,9 +1268,6 @@ function buildTaskMenuMessage(task) {
     extras += `\n✓ <b>GitHub Account:</b> <code>@${escapeHtml(task.ghUser || 'connected')}</code>`;
     extras += `\n✓ <b>Repository:</b> ${task.ghRepo ? `<code>${escapeHtml(task.ghRepo)}</code>` : '<i>Tap Select Repo below</i>'}`;
   }
-  if (isPixel && task.pixelFast) {
-    extras += `\n✓ <b>Speed Bypass:</b> ON (extra fast link)`;
-  }
   if (!isGofile && !isBuzz && !isPixel && !isLeech && !isGhRelease) {
     if (task.share) {
       extras += `\n✓ <b>Share:</b> Anyone with link`;
@@ -1386,9 +1383,6 @@ function buildTaskMenuKeyboard(task) {
       ]);
     } else {
       rows.push([{ text: destBtnText, callback_data: `tm_dest:${tid}`, style: 'primary' }]);
-    }
-    if (isPixel) {
-      rows.push([{ text: task.pixelFast ? '✓ ⚡ Speed Bypass' : '⚡ Speed Bypass', callback_data: `tm_pxfast:${tid}`, style: task.pixelFast ? 'success' : undefined }]);
     }
   } else {
     rows.push([{ text: destBtnText, callback_data: `tm_dest:${tid}`, style: 'primary' }]);
@@ -5599,14 +5593,6 @@ async function handleCallbackQuery(cb, env) {
       return;
     }
 
-    if (action === 'tm_pxfast') {
-      task.pixelFast = !task.pixelFast;
-      await getStore(env).put(`task:${tid}`, JSON.stringify(task), { expirationTtl: 7200 });
-      await editMessage(chatId, msgId, buildTaskMenuMessage(task), env, buildTaskMenuKeyboard(task));
-      await answerCb(cb.id, `Speed Bypass: ${task.pixelFast ? 'ON' : 'OFF'}`, false, env);
-      return;
-    }
-
     if (action === 'tm_share') {
       if (task.isSharedGcTemp) {
         await answerCb(cb.id, 'Shared GC links are always public.', false, env);
@@ -6266,7 +6252,6 @@ async function launchMirrorTask(task, env) {
     ghPrerelease: isGhRelease ? !!task.ghPrerelease : false,
     ghDraft: isGhRelease ? !!task.ghDraft : false,
     ghGenerateNotes: isGhRelease ? !!task.ghGenerateNotes : false,
-    pixelFast: isPixel ? !!task.pixelFast : false,
     folderId: (isGofile || isBuzz || isPixel || isLeech || isGhRelease) ? '' : task.folderId,
     folderName: isGhRelease
       ? (task.ghRepo || 'GitHub Release')

@@ -104,10 +104,6 @@ PIXELDRAIN_SITE = "https://pixeldrain.com"
 # Optional: attach uploads to your Pixeldrain account (HTTP Basic auth, API key as the password).
 # Leave unset for anonymous uploads.
 PIXELDRAIN_API_KEY = (os.environ.get("PIXELDRAIN_API_KEY") or "").strip()
-# Optional "speed bypass" link template shown as an extra button when the user turns on
-# Speed Bypass for a Pixeldrain mirror. Placeholders: {id} (file id) and {url} (normal link).
-# Default: https://cdn.pixeldrain.eu.cc/{id}?download  (override with the PIXELDRAIN_FAST_URL Actions variable)
-PIXELDRAIN_FAST_URL = (os.environ.get("PIXELDRAIN_FAST_URL") or "https://cdn.pixeldrain.eu.cc/{id}?download").strip()
 PIXELDRAIN_NOTICE_HTML = (
     "⚠ <b>Temporary Storage (Pixeldrain):</b> Anonymous uploads may be removed after a period of inactivity. "
     "Keep a copy of the original source, or /login with your personal Google Drive for permanent storage."
@@ -1707,7 +1703,6 @@ class Mirror:
         self.select_filter = (job.get("selectFilter") or "").strip()
         self.password = job.get("archivePassword") or ""
         self.share = bool(job.get("share"))
-        self.pixel_fast = bool(job.get("pixelFast"))
         conflict = job.get("conflict") or "rename"
         self.conflict = conflict if conflict in ("rename", "overwrite", "skip") else "rename"
 
@@ -2594,17 +2589,6 @@ class Mirror:
                 last_err = e
                 time.sleep(2 * (attempt + 1))
         raise RuntimeError(str(last_err or "Pixeldrain upload failed"))
-
-    def pixel_fast_link(self, r: dict) -> str:
-        """Extra speed-bypass link for a Pixeldrain result (empty if disabled / not configured)."""
-        if not (self.pixel_fast and PIXELDRAIN_FAST_URL):
-            return ""
-        fid = str(r.get("id") or "").strip()
-        if not fid:
-            return ""
-        return (PIXELDRAIN_FAST_URL
-                .replace("{id}", urllib.parse.quote(fid, safe=""))
-                .replace("{url}", str(r.get("link") or "")))
 
     def upload_pixeldrain(self, target: Path):
         if target.is_file():
@@ -5046,9 +5030,6 @@ class Mirror:
             elif is_pixel:
                 text += f"\n\n<blockquote>{PIXELDRAIN_NOTICE_HTML}</blockquote>"
                 rows = [[{"text": "▸  Open Pixeldrain", "url": r["link"], "style": "success"}]]
-                fast = self.pixel_fast_link(r)
-                if fast:
-                    rows.append([{"text": "⚡  Fast Link", "url": fast}])
             else:
                 if is_gc_temp:
                     text += f"\n\n<blockquote>{GC_TEMP_NOTICE_HTML}</blockquote>"
@@ -5119,13 +5100,8 @@ class Mirror:
             if is_gofile:
                 kb = {"inline_keyboard": [[{"text": "▸  Open Gofile Folder", "url": self.gofile_link, "style": "success"}]]} if self.gofile_link else None
             elif is_buzz or is_pixel:
-                first_ok = next((r for r in ok if r.get("link")), None)
-                first_link = first_ok.get("link") if first_ok else ""
+                first_link = next((r.get("link") for r in ok if r.get("link")), "")
                 kb = {"inline_keyboard": [[{"text": "▸  Open First File", "url": first_link, "style": "success"}]]} if first_link else None
-                if kb and is_pixel:
-                    fast = self.pixel_fast_link(first_ok)
-                    if fast:
-                        kb["inline_keyboard"].append([{"text": "⚡  Fast Link (First File)", "url": fast}])
             else:
                 rows = [[{"text": "▸  Open Folder", "url": self.folder_url(), "style": "success"}]]
                 if can_req_perm:

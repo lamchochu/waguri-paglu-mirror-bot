@@ -31,7 +31,6 @@ jobs:
           YTDL_COOKIES: ${{ secrets.YTDL_COOKIES }}
           BUZZHEAVIER_ACCOUNT_ID: ${{ secrets.BUZZHEAVIER_ACCOUNT_ID }}
           PIXELDRAIN_API_KEY: ${{ secrets.PIXELDRAIN_API_KEY }}
-          PIXELDRAIN_FAST_URL: ${{ vars.PIXELDRAIN_FAST_URL }}
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: |
           python3 runner/mirror_runner.py
