@@ -1701,6 +1701,7 @@ class Mirror:
         self.gofile_folders = {}
         self.gofile_src_token = ""
         self._cur_source_md5 = ""
+        self._cur_source_provided = False
         self._md5_cache = {}
 
         items = job.get("items") or []
@@ -1922,6 +1923,7 @@ class Mirror:
             "shared": shared,
             "direct": direct,
             "targetMd5": (f.get("md5Checksum") or "").lower() if f else "",
+            "targetMd5Remote": bool(f and f.get("md5Checksum")),
         }
 
     # ---------------- Telemetry ----------------
@@ -2327,6 +2329,7 @@ class Mirror:
                 "shared": True,
                 "direct": "",
                 "targetMd5": (d.get("md5") or "").lower() or (self._md5_cached(target) if self.mode == "normal" else ""),
+                "targetMd5Remote": bool(d.get("md5")),
             }
 
         files = sorted(
@@ -2527,6 +2530,7 @@ class Mirror:
             raise RuntimeError(drive_error_text(res, "Drive copy failed"))
         out = self.finalize(res, final, int(res.get("size") or size), False)
         out["sourceMd5"] = (meta.get("md5Checksum") or "").lower()
+        out["sourceMd5Provided"] = bool(out["sourceMd5"])
         return out
 
     def gdrive_clone_folder(self, meta: dict, name: str) -> dict:
@@ -3105,6 +3109,7 @@ class Mirror:
         md5 = str(item.get("md5") or "").lower()
         if md5 and self.mode == "normal":
             self._cur_source_md5 = md5
+            self._cur_source_provided = True
         token = self.gofile_src_account()
         dest_dir.mkdir(parents=True, exist_ok=True)
 
@@ -4543,14 +4548,17 @@ class Mirror:
                 for entry in res:
                     if isinstance(entry, dict) and not entry.get("sourceMd5"):
                         entry["sourceMd5"] = self._cur_source_md5
+                        entry["sourceMd5Provided"] = bool(self._cur_source_provided)
             elif isinstance(res, dict) and not res.get("sourceMd5"):
                 res["sourceMd5"] = self._cur_source_md5
+                res["sourceMd5Provided"] = bool(self._cur_source_provided)
         if isinstance(res, list):
             return res[0] if len(res) == 1 else {"_multi": res}
         return res
 
     def process_item(self, item: dict, item_dir: Path) -> dict:
         self._cur_source_md5 = ""
+        self._cur_source_provided = False
         item = self.resolve_item(item)
         if item.get("type") == "gdrive":
             if not self.access_token:
@@ -4569,6 +4577,7 @@ class Mirror:
             mime = meta.get("mimeType", "")
             if self.mode == "normal" and meta.get("md5Checksum"):
                 self._cur_source_md5 = str(meta["md5Checksum"]).lower()
+                self._cur_source_provided = True
             if self.dest not in ("gofile", "telegram", "ghrelease", "buzzheavier"):
                 if mime == FOLDER_MIME and self.mode != "zip":
                     return self.gdrive_clone_folder(meta, name)
@@ -4672,6 +4681,12 @@ class Mirror:
         role = (self.job.get("userRole") or "").strip()
         return f"{u} [{role}]" if role else u
 
+    @staticmethod
+    def _md5_comparable(r: dict) -> bool:
+        """A match is meaningful only if the source hash came from the source API or the target hash
+        was reported by the destination. Our own hash of the same local file compared to itself proves nothing."""
+        return bool(r.get("sourceMd5Provided") or r.get("targetMd5Remote"))
+
     def checksum_html(self, r: dict, is_leech: bool = False) -> str:
         """Show Source & Mirrored/Leeched MD5 only for normal Mirror/Leech single-file transfers."""
         if self.mode != "normal" or r.get("isDir"):
@@ -4686,7 +4701,7 @@ class Mirror:
         label = "Leeched MD5" if is_leech else "Mirrored MD5"
         if tgt:
             lines.append(f"{label}  ·  <code>{html.escape(tgt)}</code>")
-        if src and tgt and not r.get("splitPart"):
+        if src and tgt and not r.get("splitPart") and self._md5_comparable(r):
             status = "✅ Matched" if src == tgt else "⚠️ Mismatch"
             lines.append(f"Integrity  ·  {status}")
         return "\n\n".join(lines) + "\n\n"
@@ -4705,7 +4720,7 @@ class Mirror:
             parts.append(f"    Source MD5: <code>{html.escape(src)}</code>\n")
         if tgt:
             badge = ""
-            if src and not r.get("splitPart"):
+            if src and not r.get("splitPart") and self._md5_comparable(r):
                 badge = " ✅" if src == tgt else " ⚠️"
             parts.append(f"    {label} MD5: <code>{html.escape(tgt)}</code>{badge}\n")
         return "".join(parts)

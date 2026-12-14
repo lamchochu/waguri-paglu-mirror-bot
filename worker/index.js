@@ -605,7 +605,7 @@ async function findDriveExisting(accessToken, parentId, name) {
   const q = `'${parent}' in parents and name = '${qEscape(name)}' and trashed = false`;
   const params = new URLSearchParams({
     q,
-    fields: 'files(id,name,mimeType,webViewLink,size)',
+    fields: 'files(id,name,mimeType,webViewLink,size,md5Checksum)',
     pageSize: '10',
     orderBy: 'modifiedTime desc',
     supportsAllDrives: 'true',
@@ -2680,14 +2680,42 @@ async function ensureChatCommands(chatId, env) {
   if (r?.ok) await store.put(key, '1', { expirationTtl: 3 * 86400 });
 }
 
-async function getBotUsername(env) {
+async function getBotMe(env) {
   const store = getStore(env);
-  const cached = await store.get('cfg:bot_username');
-  if (cached) return cached;
+  const cached = await store.get('cfg:bot_me');
+  if (cached) {
+    try { return JSON.parse(cached); } catch (_) {}
+  }
   const r = await tgCall('getMe', {}, env);
-  const uname = r?.result?.username || '';
-  if (uname) await store.put('cfg:bot_username', uname, { expirationTtl: 30 * 86400 });
-  return uname;
+  if (r?.result) {
+    const me = { username: r.result.username || '', canReadAll: !!r.result.can_read_all_group_messages };
+    await store.put('cfg:bot_me', JSON.stringify(me), { expirationTtl: 6 * 3600 });
+    return me;
+  }
+  return { username: '', canReadAll: true }; // unknown: assume fine
+}
+
+async function getBotUsername(env) {
+  return (await getBotMe(env)).username || '';
+}
+
+// When Privacy Mode is ON and the bot is not an admin, Telegram never shows it plain files/links in groups
+async function getGroupPrivacyNote(chatId, env) {
+  try {
+    const me = await getBotMe(env);
+    if (me.canReadAll) return '';
+    const r = await tgCall('getChatMember', { chat_id: chatId, user_id: Number(getBotId(env)) }, env);
+    const st = r?.result?.status;
+    if (st === 'administrator' || st === 'creator') return '';
+    return (
+      `\n\n⚠️ <b>I can't see plain files/links in this group</b> (Privacy Mode is ON and I'm not an admin).\n` +
+      `• <b>Reply</b> <code>/m</code> or <code>/l</code> directly to the file/link, or put the command in the file's caption.\n` +
+      `• Or make me a group admin.\n` +
+      `• Or the bot owner can turn Privacy off: @BotFather → <code>/setprivacy</code> → Disable, then remove and re-add me.`
+    );
+  } catch (_) {
+    return '';
+  }
 }
 
 function getBotId(env) {
@@ -3266,12 +3294,13 @@ async function handleTelegramUpdate(update, env) {
       );
       return;
     }
+    const privacyNote = (isGroup && (isMCmd || isLCmd)) ? await getGroupPrivacyNote(chatId, env) : '';
     if (isYtCmd) {
       await sendMessage(chatId, `Usage  ·  <code>/yt https://youtube.com/watch?v=...</code>\n\n<i>Works with YouTube, Instagram, TikTok, X, Twitch, Vimeo, SoundCloud, and 1000+ media sites.</i>`, env, null, msg.message_id, threadId);
     } else if (isLCmd) {
-      await sendMessage(chatId, `Usage  ·  <code>/leech https://example.com/file.mkv</code>  or  <code>/l https://example.com/file.mkv</code>\n\n<i>Or send the file/link first, then send </i><code>/l</code><i> (or reply </i><code>/l</code><i> to it).</i>\n\n<i>Leeches direct URLs, Drive links, Gofile, SourceForge, media sites, or reply </i><code>/leech</code><i> / </i><code>/l</code><i> to any message/file directly into Telegram (auto-splits files &gt; 2 GB).</i>`, env, null, msg.message_id, threadId);
+      await sendMessage(chatId, `Usage  ·  <code>/leech https://example.com/file.mkv</code>  or  <code>/l https://example.com/file.mkv</code>\n\n<i>Or send the file/link first, then send </i><code>/l</code><i> (or reply </i><code>/l</code><i> to it).</i>\n\n<i>Leeches direct URLs, Drive links, Gofile, SourceForge, media sites, or reply </i><code>/leech</code><i> / </i><code>/l</code><i> to any message/file directly into Telegram (auto-splits files &gt; 2 GB).</i>${privacyNote}`, env, null, msg.message_id, threadId);
     } else if (isMCmd) {
-      await sendMessage(chatId, `Usage  ·  <code>/m https://example.com/file.mkv</code>\n\n<i>Or send the file/link first, then send </i><code>/m</code><i> (or reply </i><code>/m</code><i> to it).</i>\n\n<i>You can also forward/send any Telegram file (up to 4 GB), send a </i><code>https://t.me/...</code><i> post link, a </i><code>.txt</code><i> file of URLs, or </i><code>/yt &lt;url&gt;</code><i> / </i><code>/leech &lt;url&gt;</code><i>.</i>`, env, null, msg.message_id, threadId);
+      await sendMessage(chatId, `Usage  ·  <code>/m https://example.com/file.mkv</code>\n\n<i>Or send the file/link first, then send </i><code>/m</code><i> (or reply </i><code>/m</code><i> to it).</i>\n\n<i>You can also forward/send any Telegram file (up to 4 GB), send a </i><code>https://t.me/...</code><i> post link, a </i><code>.txt</code><i> file of URLs, or </i><code>/yt &lt;url&gt;</code><i> / </i><code>/leech &lt;url&gt;</code><i>.</i>${privacyNote}`, env, null, msg.message_id, threadId);
     }
     return;
   }
@@ -6192,6 +6221,18 @@ async function executeDirectDriveCopy(task, item, accessToken, env) {
     let copied = null;
     let status = 'completed';
 
+    // Source checksum as reported by Google Drive (absent for Google Docs/Sheets etc.)
+    let sourceMd5 = '';
+    try {
+      const srcHeaders = { Authorization: `Bearer ${accessToken}` };
+      if (item.resourceKey) srcHeaders['X-Goog-Drive-Resource-Keys'] = `${item.id}/${item.resourceKey}`;
+      const srcRes = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(item.id)}?fields=md5Checksum&supportsAllDrives=true`,
+        { headers: srcHeaders }
+      );
+      if (srcRes.ok) sourceMd5 = String((await srcRes.json()).md5Checksum || '').toLowerCase();
+    } catch (_) {}
+
     if (existing.length > 0) {
       if (conflict === 'skip') {
         copied = existing[0];
@@ -6222,7 +6263,7 @@ async function executeDirectDriveCopy(task, item, accessToken, env) {
         headers['X-Goog-Drive-Resource-Keys'] = `${item.id}/${item.resourceKey}`;
       }
       const copyRes = await fetch(
-        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(item.id)}/copy?fields=id,name,mimeType,webViewLink,size&supportsAllDrives=true`,
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(item.id)}/copy?fields=id,name,mimeType,webViewLink,size,md5Checksum&supportsAllDrives=true`,
         {
           method: 'POST',
           headers,
@@ -6260,10 +6301,18 @@ async function executeDirectDriveCopy(task, item, accessToken, env) {
       ? `@${task.username}`
       : (task.username || 'User');
     const title = status === 'completed' ? 'Transfer Complete' : 'Skipped — Already Exists';
+    const targetMd5 = String(copied.md5Checksum || '').toLowerCase();
+    let checksumBlock = '';
+    if (sourceMd5) checksumBlock += `Source MD5  ·  <code>${sourceMd5}</code>\n\n`;
+    if (targetMd5) checksumBlock += `Mirrored MD5  ·  <code>${targetMd5}</code>\n\n`;
+    if (sourceMd5 && targetMd5 && status === 'completed') {
+      checksumBlock += `Integrity  ·  ${sourceMd5 === targetMd5 ? '✅ Matched' : '⚠️ Mismatch'}\n\n`;
+    }
     let text =
       `<blockquote><b>${title}</b>\n\n` +
       `<code>${escapeHtml(copied.name || finalName)}</code></blockquote>\n\n` +
       `Size  ·  <code>${fmtBytes(size)}</code>\n\n` +
+      checksumBlock +
       `Folder  ·  ${escapeHtml(task.isSharedGcTemp ? 'GC Shared (5-Day Temp)' : (folderName || 'My Drive'))}\n\n` +
       `Engine  ·  <code>Drive Server-Side</code>\n\n`;
     if (shared) {
